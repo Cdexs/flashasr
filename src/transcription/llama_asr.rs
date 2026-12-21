@@ -42,6 +42,145 @@ pub(crate) struct LasStats {
     pub n_draft_proposed: i32,
     /// LLAMA-TUNE-458：音频编码耗时（仅调试开关 `LAS_SPLIT_ENC` 下拆分；否则 0）。
     pub enc_ms: f64,
+    /// REP-GUARD：1 = 撞上 `max_new_tokens` 上限（非自然 EOG 结束）。
+    pub hit_cap: i32,
+    /// REP-GUARD：1 = 解码循环中检测到 token 级短周期重复并提前早停。
+    pub hit_loop: i32,
+}
+
+/// REP-GUARD：可选解码采样参数（默认全零/纯贪心，正常路径零影响）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DecodeSampling {
+    /// 重复惩罚（`<= 1.0` 关闭）。
+    pub repeat_penalty: f32,
+    /// 重复惩罚窗口大小（最近多少个正文 token）。
+    pub repeat_last_n: i32,
+    /// 采样温度（`<= 0.0` 贪心）。
+    pub temperature: f32,
+}
+
+/// REP-GUARD 第 1 级兜底：轻度重复惩罚 + 贪心（打破短音频贪心循环，尽量保持高确定性）。
+const FALLBACK_REPEAT_PENALTY: DecodeSampling = DecodeSampling {
+    repeat_penalty: 1.15,
+    repeat_last_n: 64,
+    temperature: 0.0,
+};
+
+/// REP-GUARD 第 2 级兜底：重复惩罚 + 低温度采样（第 1 级仍复读/撞上限时启用）。
+const FALLBACK_TEMP_SAMPLE: DecodeSampling = DecodeSampling {
+    repeat_penalty: 1.15,
+    repeat_last_n: 64,
+    temperature: 0.35,
+};
+
+/// 剥离 `language X<asr_text>` 前缀，返回正文切片（用于复读/空内容判定）。
+fn strip_asr_text_prefix(raw: &str) -> &str {
+    const TAG: &str = "<asr_text>";
+    if let Some(pos) = raw.find(TAG) {
+        &raw[pos + TAG.len()..]
+    } else {
+        raw
+    }
+}
+
+/// REP-GUARD：文本级短周期重复循环检测（兜底跨 token 边界及标点/空格抖动的复读）。
+/// 归一化（仅保留字母/数字/CJK 并转小写）后检测：
+/// - 周期 `p = 1`：同一非数字字符连续出现 `>= 6` 次（避免误伤 `1000000` 等数字）；
+/// - 周期 `p ∈ 2..=12`：同一 `p` 字符片段连续重复 `>= 5` 次。
+pub(crate) fn has_text_repetition_loop(raw: &str) -> bool {
+    let chars: Vec<char> = strip_asr_text_prefix(raw)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let n = chars.len();
+    if n < 6 {
+        return false;
+    }
+    for p in 1..=12usize {
+        let min_reps = if p == 1 { 6 } else { 5 };
+        if n < p * min_reps {
+            continue;
+        }
+        let max_start = n - p * min_reps;
+        for start in 0..=max_start {
+            let pat = &chars[start..start + p];
+            if p == 1 && pat[0].is_ascii_digit() {
+                continue;
+            }
+            let mut ok = true;
+            for r in 1..min_reps {
+                let off = start + r * p;
+                if &chars[off..off + p] != pat {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// REP-GUARD：判断是否需要触发短音频复读/撞上限兜底重解。
+pub(crate) fn needs_repetition_fallback(stats: &LasStats, raw: &str) -> bool {
+    stats.hit_loop != 0 || stats.hit_cap != 0 || has_text_repetition_loop(raw)
+}
+
+fn has_nonempty_asr_body(raw: &str) -> bool {
+    strip_asr_text_prefix(raw)
+        .chars()
+        .any(|c| !c.is_whitespace())
+}
+
+/// REP-GUARD：纯决策函数 —— 首解正常直接返回；首解命中复读或撞上限时，依次以
+/// `FALLBACK_REPEAT_PENALTY` → `FALLBACK_TEMP_SAMPLE` 最多重解两次。
+fn decode_with_repetition_fallback<F>(first: LlamaDecodeOut, mut retry: F) -> LlamaDecodeOut
+where
+    F: FnMut(DecodeSampling) -> Result<LlamaDecodeOut>,
+{
+    if !needs_repetition_fallback(&first.stats, &first.raw) {
+        return first;
+    }
+    log::warn!(
+        "[REP-GUARD] greedy decode anomaly (hit_loop={} hit_cap={} n_gen={}), retrying with repeat_penalty",
+        first.stats.hit_loop,
+        first.stats.hit_cap,
+        first.stats.n_gen
+    );
+    let mut best = first;
+    for (stage, sampling) in [
+        ("repeat_penalty", FALLBACK_REPEAT_PENALTY),
+        ("temp_sample", FALLBACK_TEMP_SAMPLE),
+    ] {
+        match retry(sampling) {
+            Ok(cand) => {
+                let bad = needs_repetition_fallback(&cand.stats, &cand.raw);
+                let nonempty = has_nonempty_asr_body(&cand.raw);
+                log::warn!(
+                    "[REP-GUARD] fallback stage={} n_gen={} hit_loop={} hit_cap={} bad={} nonempty={}",
+                    stage,
+                    cand.stats.n_gen,
+                    cand.stats.hit_loop,
+                    cand.stats.hit_cap,
+                    bad,
+                    nonempty
+                );
+                if !bad && nonempty {
+                    return cand;
+                }
+                if nonempty && cand.raw.len() < best.raw.len() {
+                    best = cand;
+                }
+            }
+            Err(e) => {
+                log::warn!("[REP-GUARD] fallback stage={stage} failed: {e:#}");
+            }
+        }
+    }
+    best
 }
 
 extern "C" {
@@ -73,6 +212,9 @@ extern "C" {
         draft: *const c_char,
         max_new_tokens: c_int,
         draft_max: c_int,
+        repeat_penalty: f32,
+        repeat_last_n: c_int,
+        temperature: f32,
         out: *mut c_char,
         out_len: c_int,
         st: *mut LasStats,
@@ -541,6 +683,43 @@ impl LlamaAsr {
         max_new_tokens: Option<i32>,
         assist: DecodeAssist<'_>,
     ) -> Result<LlamaDecodeOut> {
+        let first = self.decode_once(
+            samples,
+            system,
+            prefix,
+            max_new_tokens,
+            assist,
+            DecodeSampling::default(),
+        )?;
+        let triggered = needs_repetition_fallback(&first.stats, &first.raw);
+        let out = decode_with_repetition_fallback(first, |sampling| {
+            // 兜底重解去掉 system 词库干扰与草稿，避免短音频 + 长词库再次诱导贪心循环。
+            self.decode_once(
+                samples,
+                None,
+                prefix,
+                max_new_tokens,
+                DecodeAssist::default(),
+                sampling,
+            )
+        });
+        if triggered {
+            if let Some(cb) = assist.on_partial {
+                cb(&out.raw);
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_once(
+        &self,
+        samples: &[f32],
+        system: Option<&str>,
+        prefix: &str,
+        max_new_tokens: Option<i32>,
+        assist: DecodeAssist<'_>,
+        sampling: DecodeSampling,
+    ) -> Result<LlamaDecodeOut> {
         let sys = system.map(cstr).transpose()?;
         let pre = cstr(prefix)?;
         let dr = assist
@@ -590,6 +769,9 @@ impl LlamaAsr {
                 dr.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS),
                 if dr.is_some() { DRAFT_MAX } else { 0 },
+                sampling.repeat_penalty,
+                sampling.repeat_last_n,
+                sampling.temperature,
                 out.as_mut_ptr() as *mut c_char,
                 out.len() as c_int,
                 &mut st,
@@ -945,5 +1127,158 @@ mod enc470_tests {
             shim[align..].contains("mcp.warmup = false;"),
             "对齐器编码器不预留（456）"
         );
+    }
+}
+
+#[cfg(test)]
+mod rep_guard_tests {
+    use super::{
+        decode_with_repetition_fallback, has_text_repetition_loop, needs_repetition_fallback,
+        DecodeSampling, LasStats, LlamaDecodeOut, FALLBACK_REPEAT_PENALTY, FALLBACK_TEMP_SAMPLE,
+    };
+
+    fn mk_out(raw: &str, hit_loop: i32, hit_cap: i32) -> LlamaDecodeOut {
+        LlamaDecodeOut {
+            raw: raw.to_string(),
+            stats: LasStats {
+                hit_loop,
+                hit_cap,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn text_loop_ignores_normal_speech_and_natural_reduplication() {
+        assert!(!has_text_repetition_loop("language Chinese<asr_text>你好"));
+        assert!(!has_text_repetition_loop(
+            "language Chinese<asr_text>哈哈哈，谢谢谢谢！"
+        ));
+        assert!(!has_text_repetition_loop(
+            "language Chinese<asr_text>今天天气不错......我们走吧"
+        ));
+        assert!(!has_text_repetition_loop(
+            "language English<asr_text>hey, hey, hey, let's go."
+        ));
+        assert!(!has_text_repetition_loop(
+            "language Chinese<asr_text>总计1000000元"
+        ));
+    }
+
+    #[test]
+    fn text_loop_detects_single_and_phrase_repetition() {
+        assert!(has_text_repetition_loop(
+            "language Chinese<asr_text>的的的的的的"
+        ));
+        assert!(has_text_repetition_loop(
+            "language English<asr_text>hey, hey, hey, hey, hey, "
+        ));
+        assert!(has_text_repetition_loop(
+            "language Chinese<asr_text>你好你好你好你好你好。"
+        ));
+    }
+
+    #[test]
+    fn needs_fallback_triggers_on_loop_cap_or_text() {
+        let ok = LasStats::default();
+        assert!(!needs_repetition_fallback(
+            &ok,
+            "language Chinese<asr_text>今天开会"
+        ));
+        assert!(needs_repetition_fallback(
+            &LasStats {
+                hit_loop: 1,
+                ..Default::default()
+            },
+            "language Chinese<asr_text>短文本"
+        ));
+        assert!(needs_repetition_fallback(
+            &LasStats {
+                hit_cap: 1,
+                ..Default::default()
+            },
+            "language Chinese<asr_text>短文本"
+        ));
+        assert!(needs_repetition_fallback(
+            &ok,
+            "language English<asr_text>hey, hey, hey, hey, hey, "
+        ));
+    }
+
+    #[test]
+    fn fallback_skips_retry_when_greedy_is_clean() {
+        let mut calls = 0usize;
+        let out = decode_with_repetition_fallback(
+            mk_out("language Chinese<asr_text>正常识别结果", 0, 0),
+            |_| {
+                calls += 1;
+                Ok(mk_out("不应调用", 0, 0))
+            },
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(out.raw, "language Chinese<asr_text>正常识别结果");
+    }
+
+    #[test]
+    fn fallback_adopts_stage1_repeat_penalty_when_clean() {
+        let mut seen = Vec::new();
+        let out = decode_with_repetition_fallback(
+            mk_out("language English<asr_text>hey, hey, hey, hey, hey, ", 1, 0),
+            |s| {
+                seen.push(s);
+                Ok(mk_out("language English<asr_text>hey there", 0, 0))
+            },
+        );
+        assert_eq!(seen, vec![FALLBACK_REPEAT_PENALTY]);
+        assert_eq!(out.raw, "language English<asr_text>hey there");
+    }
+
+    #[test]
+    fn fallback_escalates_to_stage2_temp_sampling_when_stage1_still_bad() {
+        let mut seen = Vec::new();
+        let out = decode_with_repetition_fallback(
+            mk_out("language Chinese<asr_text>对对对对对对", 0, 1),
+            |s: DecodeSampling| {
+                seen.push(s);
+                if s == FALLBACK_REPEAT_PENALTY {
+                    Ok(mk_out("language Chinese<asr_text>对对对对对对", 1, 0))
+                } else {
+                    Ok(mk_out("language Chinese<asr_text>对，我同意。", 0, 0))
+                }
+            },
+        );
+        assert_eq!(seen, vec![FALLBACK_REPEAT_PENALTY, FALLBACK_TEMP_SAMPLE]);
+        assert_eq!(out.raw, "language Chinese<asr_text>对，我同意。");
+    }
+
+    #[test]
+    fn fallback_keeps_shorter_nonempty_candidate_if_all_stages_anomalous() {
+        let out = decode_with_repetition_fallback(
+            mk_out(
+                "language English<asr_text>hey, hey, hey, hey, hey, hey, hey, hey, ",
+                1,
+                0,
+            ),
+            |s| {
+                if s == FALLBACK_REPEAT_PENALTY {
+                    Ok(mk_out("language English<asr_text>hey, hey, hey, hey, hey, ", 1, 0))
+                } else {
+                    anyhow::bail!("simulated decode error")
+                }
+            },
+        );
+        assert_eq!(
+            out.raw,
+            "language English<asr_text>hey, hey, hey, hey, hey, "
+        );
+    }
+
+    #[test]
+    fn shim_has_loop_guard_and_sampling_hooks() {
+        let shim = include_str!("../../native/llama_asr/shim.cpp");
+        assert!(shim.contains("static bool has_token_loop("));
+        assert!(shim.contains("static llama_token sample_token("));
+        assert!(shim.contains("int32_t hit_cap;"));
+        assert!(shim.contains("int32_t hit_loop;"));
     }
 }

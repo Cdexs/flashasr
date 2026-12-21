@@ -17,8 +17,10 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "llama.h"
@@ -176,6 +178,10 @@ struct las_stats {
     int32_t n_draft_proposed;
     // LLAMA-TUNE-458：音频编码耗时（仅 LAS_SPLIT_ENC 调试开关下拆分计时；否则 0，含在 prefill_ms 里）。
     double enc_ms;
+    // REP-GUARD：1 = 撞上 max_new_tokens 上限（非自然 EOG 结束）；0 = 正常结束。
+    int32_t hit_cap;
+    // REP-GUARD：1 = 检测到 token 级短周期重复循环并提前早停；0 = 未触发。
+    int32_t hit_loop;
 };
 
 // 创建引擎。gpu=1：模型与音频编码器全部放 GPU（有可用 GPU 设备时）；gpu=0：纯 CPU。
@@ -296,6 +302,84 @@ static int argmax(const float * logits, int n) {
     return best;
 }
 
+// REP-GUARD：检测生成历史尾部是否陷入短周期重复循环。
+// - 周期 p = 1：同一 token 连续出现 >= 6 次（排除正常叠词如「哈哈哈」「谢谢谢谢」）。
+// - 周期 p ∈ [2, 8]：同一 p-token 片段连续重复 >= 5 次（总计至少 10 个 token）。
+static bool has_token_loop(const std::vector<llama_token> & hist) {
+    const size_t n = hist.size();
+    for (size_t p = 1; p <= 8; p++) {
+        const size_t min_reps = (p == 1) ? 6 : 5;
+        if (n < p * min_reps) continue;
+        bool match = true;
+        const size_t tail = n - p;
+        for (size_t r = 1; r < min_reps && match; r++) {
+            const size_t base = n - p * (r + 1);
+            for (size_t k = 0; k < p; k++) {
+                if (hist[base + k] != hist[tail + k]) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+// REP-GUARD：可选重复惩罚 + 温度采样（仅在 repeat_penalty > 1.0 或 temperature > 0.0 时调用；
+// 默认纯贪心路径直接走 argmax，零额外开销、结果逐位不变）。
+static llama_token sample_token(const float * logits, int n_vocab,
+                                const std::vector<llama_token> & hist, size_t penalty_start,
+                                float repeat_penalty, int repeat_last_n, float temperature,
+                                std::mt19937 & rng) {
+    if (repeat_penalty <= 1.0f && temperature <= 0.0f) {
+        return (llama_token) argmax(logits, n_vocab);
+    }
+    std::vector<float> buf(logits, logits + n_vocab);
+    if (repeat_penalty > 1.0f && repeat_last_n > 0 && hist.size() > penalty_start) {
+        const size_t avail = hist.size() - penalty_start;
+        const size_t take = avail < (size_t) repeat_last_n ? avail : (size_t) repeat_last_n;
+        const size_t begin = hist.size() - take;
+        std::unordered_set<llama_token> seen;
+        seen.reserve(take);
+        for (size_t i = begin; i < hist.size(); i++) {
+            llama_token t = hist[i];
+            if (t >= 0 && t < n_vocab && seen.insert(t).second) {
+                if (buf[t] > 0.0f) buf[t] /= repeat_penalty;
+                else buf[t] *= repeat_penalty;
+            }
+        }
+    }
+    if (temperature <= 0.0f) {
+        return (llama_token) argmax(buf.data(), n_vocab);
+    }
+    // Top-K (k=40) + 温度缩放 + Softmax 采样
+    const int k = n_vocab < 40 ? n_vocab : 40;
+    std::vector<int> idx((size_t) n_vocab);
+    for (int i = 0; i < n_vocab; i++) idx[(size_t) i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                      [&buf](int a, int b) { return buf[a] > buf[b]; });
+    const float max_logit = buf[idx[0]];
+    std::vector<double> probs((size_t) k);
+    double sum = 0.0;
+    for (int i = 0; i < k; i++) {
+        double v = std::exp((double) (buf[idx[i]] - max_logit) / (double) temperature);
+        probs[(size_t) i] = v;
+        sum += v;
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        return (llama_token) idx[0];
+    }
+    std::uniform_real_distribution<double> dist(0.0, sum);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (int i = 0; i < k; i++) {
+        acc += probs[(size_t) i];
+        if (r <= acc) return (llama_token) idx[i];
+    }
+    return (llama_token) idx[k - 1];
+}
+
 static std::vector<llama_token> tokenize(const llama_vocab * v, const std::string & s) {
     if (s.empty()) return {};
     int n = -p_llama_tokenize(v, s.c_str(), (int32_t) s.size(), nullptr, 0, false, false);
@@ -332,13 +416,18 @@ static std::vector<llama_token> lookup_draft(const std::vector<llama_token> & dr
 
 // 解码一段 16k 单声道 PCM。
 // system：上下文 / 词库（nullptr 或空 = 不加 system 消息）；prefix：assistant 预填（如 "language Chinese<asr_text>"）；
-// draft：草稿文字（nullptr 或空 = 关闭推测解码）；max_new_tokens：生成上限。
+// draft：草稿文字（nullptr 或空 = 关闭推测解码）；max_new_tokens：生成上限；
+// repeat_penalty / repeat_last_n / temperature：可选采样参数（<=1.0 / <=0.0 时保持纯贪心 + 推测解码不变）。
 // 输出 out = prefix + 生成内容（原样，含 "language X<asr_text>" 等特殊 token 文本）。返回 0 = 成功。
 extern "C" int las_decode(las_engine * e, const float * pcm, int n_samples, const char * system, const char * prefix,
-               const char * draft, int max_new_tokens, int draft_max, char * out, int out_len,
+               const char * draft, int max_new_tokens, int draft_max,
+               float repeat_penalty, int repeat_last_n, float temperature,
+               char * out, int out_len,
                las_stats * st, char * err, int err_len, las_partial_fn on_partial, void * user) {
     using clk = std::chrono::steady_clock;
     las_stats s{};
+    const bool use_sampling = (repeat_penalty > 1.0f || temperature > 0.0f);
+    if (use_sampling) draft_max = 0;
     if (draft_max > 0) draft_max = las_env_int("LAS_DRAFT_MAX", draft_max);
     const bool split_enc = las_env_set("LAS_SPLIT_ENC");
     std::string prompt;
@@ -463,14 +552,25 @@ extern "C" int las_decode(las_engine * e, const float * pcm, int n_samples, cons
     }
     std::vector<llama_token> hist;
     std::string gen = pre;
-    llama_token cur = (llama_token) argmax(p_llama_get_logits_ith(e->ctx, -1), e->n_vocab);
+    std::mt19937 rng(42u);
+    // penalty_start：若未预填语种前缀，跳过前导 `language X<asr_text>` 标记，只对正文施加重复惩罚。
+    size_t penalty_start = 0;
+    bool seen_asr_text = !pre.empty();
+    llama_token cur = sample_token(p_llama_get_logits_ith(e->ctx, -1), e->n_vocab,
+                                   hist, penalty_start, repeat_penalty, repeat_last_n, temperature, rng);
     llama_batch batch = p_llama_batch_init(draft_max + 1, 0, 1);
     bool done = false;
+    bool natural_eog = false;
     while (!done && s.n_gen < max_new_tokens) {
-        if (p_llama_vocab_is_eog(e->vocab, cur)) break;
+        if (p_llama_vocab_is_eog(e->vocab, cur)) { natural_eog = true; break; }
         append_piece(e->vocab, cur, gen);
         hist.push_back(cur);
+        if (!seen_asr_text && e->asr_text_tok >= 0 && cur == e->asr_text_tok) {
+            seen_asr_text = true;
+            penalty_start = hist.size();
+        }
         s.n_gen++;
+        if (has_token_loop(hist)) { s.hit_loop = 1; break; }
         if (s.n_gen >= max_new_tokens) break;
         std::vector<llama_token> d = dtoks.empty() ? std::vector<llama_token>{} : lookup_draft(dtoks, hist, draft_max);
         int room = max_new_tokens - s.n_gen;
@@ -489,13 +589,19 @@ extern "C" int las_decode(las_engine * e, const float * pcm, int n_samples, cons
         s.n_draft_proposed += (int32_t) d.size();
         // 逐位验证：logits[i] 的 argmax 应等于 d[i]（即位置 i+1 的 token）。
         size_t acc = 0;
-        llama_token next = (llama_token) argmax(p_llama_get_logits_ith(e->ctx, 0), e->n_vocab);
+        llama_token next = sample_token(p_llama_get_logits_ith(e->ctx, 0), e->n_vocab,
+                                        hist, penalty_start, repeat_penalty, repeat_last_n, temperature, rng);
         while (acc < d.size() && next == d[acc]) {
-            if (p_llama_vocab_is_eog(e->vocab, next)) break;
+            if (p_llama_vocab_is_eog(e->vocab, next)) { natural_eog = true; done = true; break; }
             append_piece(e->vocab, next, gen);
             hist.push_back(next);
+            if (!seen_asr_text && e->asr_text_tok >= 0 && next == e->asr_text_tok) {
+                seen_asr_text = true;
+                penalty_start = hist.size();
+            }
             s.n_gen++;
             acc++;
+            if (has_token_loop(hist)) { s.hit_loop = 1; done = true; break; }
             if (s.n_gen >= max_new_tokens) { done = true; break; }
             next = (llama_token) argmax(p_llama_get_logits_ith(e->ctx, (int32_t) acc), e->n_vocab);
         }
@@ -505,6 +611,9 @@ extern "C" int las_decode(las_engine * e, const float * pcm, int n_samples, cons
         if (acc < d.size()) p_llama_memory_seq_rm(mem, 0, n_past, -1);
         cur = next;
         if (on_partial) on_partial(user, gen.c_str());
+    }
+    if (!natural_eog && !s.hit_loop && s.n_gen >= max_new_tokens) {
+        s.hit_cap = 1;
     }
     p_llama_batch_free(batch);
     // DRAFT-LANG-PREV-458：记下本次模型自写的语种标记（到 <asr_text> 为止，≤8 个 token），供下一窗草稿用。
