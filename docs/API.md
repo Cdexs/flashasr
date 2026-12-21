@@ -4,7 +4,7 @@
 > 
 > - 服务版本：**flashasr 0.1.0**
 > - 协议版本：**1**（连接码 `v=1`，`/v1/status` 返回 `"protocol": 1`）
-> - 文档日期：2026-10-30
+> - 文档日期：2026-12-21
 > - 参考实现：`tools/asr-client/feiyin_asr_client.py`（纯标准库 Python，可直接跑通全流程，也是服务端冒烟测试）
 
 ---
@@ -78,10 +78,10 @@ flashasr 的 WebSocket 协议**照阿里云百炼实时语音识别的 `run-task
 
 | 步              | 做什么                                                                           | 关键点                                                                       |
 | -------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| ① 拿连接码         | 在 flashasr 管理界面「添加终端」，得到二维码 / 连接码 `flash-asr://pair?...`；同机程序可直接读本机配对文件（§3.4） | 新 key 须在 **10 分钟内**完成首次识别                                                 |
+| ① 拿连接码与配对码     | 在 flashasr 管理界面「添加终端」，得到二维码 / 连接码 `flash-asr://pair?...` 及独立显示的 **6 位数字配对码**；同机程序可直接读本机配对文件（§3.4，免配对码） | 新 key 须在 **10 分钟内**完成首次绑定（发 `pair-terminal` / `run-task` / 词库同步） |
 | ② TLS + 指纹钉扎   | TCP 连 `主机:端口` → TLS 1.3 握手 → 取服务端证书 DER 算 SHA-256 → 与连接码 `fp` 比对              | **比对通过才能发任何应用数据**                                                         |
 | ③ WebSocket 升级 | `GET /`，带 `Authorization: Bearer <key>`                                       | 101 成功；401 / 503 正文是错误码                                                   |
-| ④ `run-task`   | 发 JSON，带 `device_id` / `device_name` 与开关参数                                    | 收到 `task-started` 后才开始发音频                                                 |
+| ④ `run-task`   | 发 JSON，带 `user_id` / `device_id` / `device_name`（远程首次绑定另带 `pair_code`）与开关参数 | 收到 `task-started` 后才开始发音频                                                 |
 | ⑤ 发音频、收结果      | 二进制帧发 PCM（建议 100 ms / 3200 字节一帧），说完发 `finish-task`                            | 预览 `sentence_end=false` 反复多条；终稿 `sentence_end=true` 一条；最后 `task-finished` |
 
 ### 2.2 最小可运行 Python 示例
@@ -123,14 +123,14 @@ if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() != fp:
 host_hdr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 with connect(f"ws://{host_hdr}/", sock=tls, compression=None,
              additional_headers={"Authorization": f"Bearer {key}"}) as ws:
-    # ④ run-task
+    # ④ run-task（远程终端首次绑定还需在 feiyin 中传入 6 位数字 "pair_code"）
     task_id = uuid.uuid4().hex
     ws.send(json.dumps({
         "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
         "payload": {"task_group": "audio", "task": "asr", "function": "recognition",
                     "model": "flashasr", "input": {},
                     "parameters": {"format": "pcm", "sample_rate": 16000,
-                                   "feiyin": {"device_id": "demo0000device01", "device_name": "quickstart"}}},
+                                   "feiyin": {"user_id": "Demo01", "device_id": "demo0000device01", "device_name": "quickstart"}}},
     }))
 
     with wave.open(wav_path) as w:
@@ -162,7 +162,7 @@ with connect(f"ws://{host_hdr}/", sock=tls, compression=None,
 
 ### 3.1 连接码（二维码内容）
 
-服务端「添加终端」后给出三种等价形式：二维码、连接码（二维码的文字版）、分开显示的地址 + key + 指纹。连接码格式：
+服务端「添加终端」后给出三种等价形式：二维码、连接码（二维码的文字版）、分开显示的地址 + key + 指纹，并在弹窗中**独立展示 6 位数字配对码（`pair_code`，不拼入二维码与连接码 URI，防连接码泄露即被冒用）**。连接码格式：
 
 ```
 flash-asr://pair?v=1&lan=192.168.1.5:7860&wan=asr.example.com:7860&key=MFRGGZDFMZTWQ2LKNNWG23TPOA&fp=3f9a0c...（64 位十六进制）
@@ -389,6 +389,7 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
         "output_optimization_enabled": false,
         "strip_trailing_punct": false,
         "chinese_script": "simplified",
+        "word_times": true,
         "scene": { "kind": "chat", "style_hint": "口语、简短", "multiline_safe": false }
       }
     }
@@ -451,7 +452,7 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 #### 热词规则（`vocabulary`）
 
 - **写法**：字符串数组（推荐，**数组靠前的优先**），或百炼的 `{"词": 权重}` 对象（权重被忽略；对象写法的键顺序不保证，优先级不可控）。数组里的非字符串元素被忽略。
-- **每个终端独立**：服务端只用本次 `run-task` 带来的词，不掺服务端本机词库、也不掺其它终端的词。
+- **按 `user_id` 加载并合并**：识别时服务端会自动加载该 `user_id` 存储在服务端的词库（用户词条 + 系统自动学习词条，按命中频次 `hit_count DESC` 排序），再将本次 `run-task` 附带的 `parameters.vocabulary` 去重追加合并（服务端高频词在前）。同一 `user_id` 下多台终端共享该词库，不会掺入其它用户的词。
 - **注入识别模型时的过滤**（被过滤的词仍参与 `wordbook_hits` 统计）：
   - 首尾空白去掉，空串与重复项去掉；
   - **纯 ASCII 词条（纯英文 / 数字，如 `LiveKit`、`iPhone15`）不注入**——实测这类词会带偏中文识别；含至少一个非 ASCII 字符的词（如 `鸿蒙OS`）照常注入；
@@ -460,8 +461,8 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 
 #### 成功与失败
 
-- 成功 ⇒ 服务端立即回 `task-started`（§5.6.1），之后开始发音频。
-- 参数 / 鉴权层面的失败 ⇒ 直接回 `task-failed`，**不会**先回 `task-started`：`InvalidParameter`、`ServicePaused`、`UnsupportedFormat`、`MissingDeviceInfo`、`InvalidKey`、`KeyExpired`、`KeyRevoked`、`DeviceMismatch`。其中后五个之后服务端**断开连接**。
+- 成功 ⇒ 服务端立即回 `task-started`（§5.7.1），之后开始发音频。
+- 参数 / 鉴权层面的失败 ⇒ 直接回 `task-failed`，**不会**先回 `task-started`：`InvalidParameter`、`ServicePaused`、`UnsupportedFormat`、`MissingDeviceInfo`、`InvalidKey`、`KeyExpired`、`KeyRevoked`、`InvalidPairCode`、`InvalidUserId`、`UserMismatch`、`DeviceMismatch`。其中后八个（鉴权与身份错误）之后服务端**断开连接**。
 - 识别引擎层面的失败 ⇒ **先回 `task-started`，紧接着回 `task-failed`**：`ModelNotReady`、`ServiceBusy`、`EngineRestarted`、`InternalError`（以及极少见的引擎侧 `InvalidParameter`）。终端不能把 `task-started` 当作「一定能识别成功」。
 
 ### 5.4 二进制音频帧（终端 → 服务端）
@@ -935,9 +936,9 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 
 **能开始识别** ⇔ `engine_online && local_realtime_ready && !paused`。
 
-### 7.2 `POST /v1/profile/voiceprint/reset`：重置本终端声纹
+### 7.2 `POST /v1/profile/voiceprint/reset`：重置当前用户声纹
 
-服务端为每个终端单独累积使用人的声纹，攒够后自动滤掉其他人的声音（旁边的人说话、视频声音等）。终端换了使用人，或觉得过滤有误时，可以清空**本终端自己的**声纹，之后从零重新累积。终端由 key 确定，不收其它参数。
+服务端按终端绑定的 **`user_id`** 维度累积使用人的声纹（同一 `user_id` 下的多台终端共享；未绑定 `user_id` 时回退终端内部编号），攒够后自动滤掉其他人的声音（旁边的人说话、视频声音等）。需要重新录入或觉得过滤有误时，可以清空**当前用户**的声纹，之后从零重新累积。归属用户由 key 对应的终端自动确定，不收其它参数。
 
 请求（无正文）：
 
@@ -970,7 +971,7 @@ Content-Length: 0
 | 错误码                 | 出现在                                           | 触发条件                                                                                                                                                                                                  | 连接                         | 建议处理                                                               | 重试   | 重新配对 |
 | ------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------------ | ---- | ---- |
 | `InvalidKey`        | 升级 401 正文；`run-task` 的 `task-failed`；HTTP 401 | 没带 key / key 不存在 / 格式不对 / 本机 key 从非回环来源连接；过期 key 被服务端清理后                                                                                                                                              | **断开**                     | 「需要重新配对」                                                           | ❌    | ✅    |
-| `KeyExpired`        | 升级 401；`task-failed`                          | 新 key 生成后 10 分钟内没完成首次识别                                                                                                                                                                               | **断开**                     | 「连接码已过期，请在服务端重新添加终端」                                               | ❌    | ✅    |
+| `KeyExpired`        | 升级 401；`task-failed`                          | 新 key 生成后 10 分钟内没完成首次绑定（`pair-terminal` / `run-task` / `get-wordbook` / `update-wordbook`）                                                                                                   | **断开**                     | 「连接码已过期，请在服务端重新添加终端」                                               | ❌    | ✅    |
 | `KeyRevoked`        | 升级 401；`task-failed`                          | key 已被撤销（进行中的识别会先收到此事件再断开）                                                                                                                                                                            | **断开**                     | 「已被对方移除，需要重新配对」                                                    | ❌    | ✅    |
 | `DeviceMismatch`    | `task-failed`                                 | key 已绑定其它 `device_id`                                                                                                                                                                                 | **断开**                     | 「需要重新配对」；检查 `device_id` 是否被意外重置                                    | ❌    | ✅    |
 | `InvalidPairCode`   | `task-failed`                                 | 首次绑定远程终端时未传 6 位数字 `pair_code`，或传入的配对码与服务端生成的不一致                                                                                                                                                       | **断开**                     | 「配对码错误，请核对服务端显示的 6 位数字配对码」                                         | ❌    | ✅    |
@@ -978,7 +979,7 @@ Content-Length: 0
 | `UserMismatch`      | `task-failed`                                 | 已绑定终端后续连接传入的 `user_id` 与首次绑定的不一致                                                                                                                                                                      | **断开**                     | 「当前终端已绑定其它用户，需要重新配对」                                               | ❌    | ✅    |
 | `MissingDeviceInfo` | `task-failed`                                 | `device_id` 或 `device_name` 缺失 / 去空白后为空，或 `device_id` 超过 32 位                                                                                                                                         | **断开**                     | 程序错误，修代码                                                           | ❌    | ❌    |
 | `ServicePaused`     | 升级 503 正文；`task-failed`                       | 服务端暂停接入（进行中的识别不受影响）                                                                                                                                                                                   | 503 时无连接；`task-failed` 时保持 | 「对方已暂停，稍后再试」；可轮询 `/v1/status` 的 `paused`                           | ✅ 稍后 | ❌    |
-| `InvalidParameter`  | `task-failed`                                 | JSON 解析失败（`bad json`）；未知 `action`（`unknown action`）；缺 `task_id`（`missing task_id`）；已有进行中的识别又发 `run-task`（`a task is already running`）；`finish-task` 的 `task_id` 对不上或没有进行中的识别（`no such task`）；引擎拒绝本段参数 | 保持                         | 程序错误，记日志                                                           | ❌    | ❌    |
+| `InvalidParameter`  | `task-failed`                                 | JSON 解析失败（`bad json`）；未知 `action`（`unknown action`）；缺 `task_id`（`missing task_id`）；已有进行中的识别又发 `run-task`（`a task is already running`）；`finish-task` 的 `task_id` 对不上或没有进行中的识别（`no such task`）；`update-wordbook` 传了 `system_words`（`system wordbook cannot be updated by client`）或缺 `user_words` 数组（`missing user_words array`）；引擎拒绝本段参数 | 保持                         | 程序错误，记日志                                                           | ❌    | ❌    |
 | `UnsupportedFormat` | `task-failed`                                 | `format` 不是 `pcm` 或 `sample_rate` 不是 16000                                                                                                                                                            | 保持                         | 程序错误：改为 PCM 16 kHz                                                 | ❌    | ❌    |
 | `ModelNotReady`     | `task-failed`（在 `task-started` 之后）            | 识别模型还没加载完，或引擎不在线                                                                                                                                                                                      | 保持                         | 「对方识别模型未就绪，稍后再试」；可轮询 `/v1/status` 直到 `local_realtime_ready = true` | ✅ 稍后 | ❌    |
 | `ServiceBusy`       | `task-failed`（在 `task-started` 之后）            | 服务端识别通道已满                                                                                                                                                                                             | 保持                         | 「对方正忙，稍后再试」；退避重试（如 1 s、2 s、4 s）                                    | ✅ 退避 | ❌    |
@@ -1123,7 +1124,7 @@ DEFAULT_PORT = 7860
 FRAME_BYTES = 3200                 # 100 ms @ 16 kHz s16le mono
 PING_EVERY = 20                    # 秒，须 < 60 秒空闲超时
 DEVICE_FILE = os.path.expanduser("~/.flashasr-client.json")
-REPAIR_CODES = {"InvalidKey", "KeyExpired", "KeyRevoked", "DeviceMismatch"}
+REPAIR_CODES = {"InvalidKey", "KeyExpired", "KeyRevoked", "InvalidPairCode", "UserMismatch", "DeviceMismatch"}
 
 
 # ---------- 配对 ----------
@@ -1271,6 +1272,7 @@ def run_task_msg(task_id, args):
         "punctuation_prediction_enabled": True,
         "translation_enabled": args.translate,
         "feiyin": {
+            "user_id": getattr(args, "user_id", "Demo01"),  # 1～12 位字母开头+字母数字；首次远程绑定还需传 pair_code
             "device_id": device_id(),
             "device_name": args.device_name,
             "output_optimization_enabled": args.optimize,
@@ -1430,6 +1432,7 @@ const HOST = "192.168.1.5";
 const PORT = 7860;
 const KEY = "<KEY>";                  // 规整后的 key
 const FINGERPRINT = "<FINGERPRINT>";  // 64 位小写十六进制
+const USER_ID = "Demo01";             // 1～12 位字母开头+字母数字（首次远程绑定还需传 pair_code）
 const DEVICE_ID = "a1b2c3d4e5f6g7h8"; // 首次生成后持久保存
 const DEVICE_NAME = "node-demo";
 
@@ -1500,7 +1503,7 @@ async function main(pcmPath) {
           punctuation_prediction_enabled: true,
           translation_enabled: false,
           vocabulary: ["飞书", "张一鸣"],
-          feiyin: { device_id: DEVICE_ID, device_name: DEVICE_NAME },
+          feiyin: { user_id: USER_ID, device_id: DEVICE_ID, device_name: DEVICE_NAME },
         },
       },
     }));
@@ -1639,6 +1642,7 @@ class FlashAsrSession(
                     .put("translation_enabled", translate)
                     .put("vocabulary", JSONArray(vocabulary))
                     .put("feiyin", JSONObject()
+                        .put("user_id", userId)          // 1～12 位字母开头+字母数字；首次远程绑定另传 pair_code
                         .put("device_id", deviceId)
                         .put("device_name", deviceName)
                         .put("scene", JSONObject().put("kind", "chat")))
@@ -1796,7 +1800,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
                     "punctuation_prediction_enabled": true,
                     "translation_enabled": translate,
                     "vocabulary": vocabulary,
-                    "feiyin": ["device_id": deviceId, "device_name": deviceName],
+                    "feiyin": ["user_id": userId, "device_id": deviceId, "device_name": deviceName], // 首次远程绑定另传 pair_code
                 ] as [String: Any],
             ] as [String: Any],
         ]
@@ -1991,7 +1995,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 ① 确认在信任挑战里返回了 `.useCredential`（§10.4）；② 若 App Transport Security 拦截了对域名的连接，需要在 `Info.plist` 为该域名配置例外（连接局域网 IP 一般不受影响）；③ 首次访问局域网时系统会弹「本地网络」权限，需在 `Info.plist` 填写 `NSLocalNetworkUsageDescription`。
 
 **Q18：换了使用人，旁人声音过滤不准。**
-调用 `POST /v1/profile/voiceprint/reset` 清空本终端声纹，之后从零累积。终端被撤销时声纹会自动删除。
+调用 `POST /v1/profile/voiceprint/reset` 清空当前 `user_id` 下的声纹（同用户多台终端共享），之后从零累积。撤销终端时，仅当该 `user_id` 下已无其它有效终端才会删除其声纹。
 
 **Q19：标点开着，为什么短句末尾没有句号？**
 标点收尾规则：不超过 5 个单位（每个汉字算 1、每个英文词 / 数字算 1）的短句自动去掉句末标点，适合聊天输入。需要始终去掉句末标点时用 `feiyin.strip_trailing_punct = true`；需要完全无标点时把 `punctuation_prediction_enabled` 设为 `false`。

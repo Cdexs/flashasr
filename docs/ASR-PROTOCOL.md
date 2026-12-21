@@ -182,7 +182,7 @@ Authorization: Bearer <key>
 
 **系统词库自动学习**：终稿输出优化产生的 `learn_suggestions` 会在服务端按现有候选校验与晋升阈值自动累积并写入该 `user_id` 的系统词库（`source="system"`），同时记录词频命中次数。
 
-成功 ⇒ 服务端回 `task-started`（§5.1），**之后**才能发音频。失败 ⇒ `task-failed`（§5.4）；**注意 `task-started` 只代表请求被受理，不代表识别通道已开好**：`ModelNotReady` / `ServiceBusy` 是在 `task-started` 之后才以 `task-failed` 告知的（识别中途还可能 `EngineRestarted`），终端收到 `task-started` 后仍须处理 `task-failed`。其中 `KeyRevoked` / `KeyExpired` / `InvalidKey` / `DeviceMismatch` / `MissingDeviceInfo` 之后服务端**断开连接**。
+成功 ⇒ 服务端回 `task-started`（§5.1），**之后**才能发音频。失败 ⇒ `task-failed`（§5.4）；**注意 `task-started` 只代表请求被受理，不代表识别通道已开好**：`ModelNotReady` / `ServiceBusy` 是在 `task-started` 之后才以 `task-failed` 告知的（识别中途还可能 `EngineRestarted`），终端收到 `task-started` 后仍须处理 `task-failed`。其中 `KeyRevoked` / `KeyExpired` / `InvalidKey` / `InvalidPairCode` / `InvalidUserId` / `UserMismatch` / `DeviceMismatch` / `MissingDeviceInfo` 之后服务端**断开连接**。
 
 ### 4.2 音频：二进制帧
 
@@ -309,7 +309,7 @@ Authorization: Bearer <key>
 
 | `error_code` | 何时 | 连接 | 终端提示建议 |
 | --- | --- | --- | --- |
-| `InvalidParameter` | JSON 坏、未知 `action`、缺 `task_id`、已有进行中的识别、`finish-task` 对不上 | 保持 | 程序错误，记日志 |
+| `InvalidParameter` | JSON 坏、未知 `action`、缺 `task_id`、已有进行中的识别、`finish-task` 对不上、`update-wordbook` 传 `system_words` 或缺 `user_words` | 保持 | 程序错误，记日志 |
 | `UnsupportedFormat` | 非 pcm / 非 16000Hz | 保持 | 程序错误 |
 | `MissingDeviceInfo` | 缺 `device_id` / `device_name` 或 `device_id` 超 32 位 | **断开** | 程序错误 |
 | `InvalidPairCode` | 首次绑定未传 6 位数字配对码或配对码错误 | **断开** | 配对码错误，请核对后重试 |
@@ -331,7 +331,7 @@ Authorization: Bearer <key>
 | 请求 | 作用 | 成功返回 |
 | --- | --- | --- |
 | `GET /v1/status` + `Authorization: Bearer <key>` | 服务状态，终端据此决定能否开始识别 | `200` `{"service":"flashasr","version":"0.1.0","protocol":1,"engine_online":true,"local_realtime_ready":true,"llm_configured":false,"paused":false,"max_sessions":8,"active_sessions":1,"free_sessions":7}` |
-| `POST /v1/profile/voiceprint/reset` + `Authorization: Bearer <key>`（无正文） | 清空**本终端自己**的声纹，之后从零重新累积（终端由 key 确定，不收其它参数） | `200` `{"reset":true}` |
+| `POST /v1/profile/voiceprint/reset` + `Authorization: Bearer <key>`（无正文） | 清空**当前终端所属 `user_id`** 的声纹（同用户多终端共享；未绑定时按终端编号），之后从零重新累积 | `200` `{"reset":true}` |
 
 - `engine_online = false` ⇒ `local_realtime_ready` / `llm_configured` 恒为 `false`。
 - `llm_configured` = 服务端开了大模型且填了地址和 key（输出优化可用）。
@@ -368,11 +368,11 @@ Authorization: Bearer <key>
 | 项 | 百炼 | 飞音 v1 |
 | --- | --- | --- |
 | 鉴权 | `Authorization: bearer <API Key>` | 同写法，key 来自配对；另须钉扎证书指纹 |
-| 终端身份 | 无 | `parameters.feiyin.device_id / device_name` 必填 |
+| 终端身份 | 无 | `parameters.feiyin.user_id / device_id / device_name` 必填；首次远程配对另须 6 位数字 `pair_code` |
 | 音频格式 | pcm / opus / wav… 多采样率 | 一期只 pcm 16k |
 | 句子 | 多句，每句一个 `sentence_id` | 一期整段一句，`text` 为全文 |
 | 心跳 | `heartbeat` 参数 | 一期没有；用 WebSocket Ping 保活（§3） |
-| 扩展 | — | `output.feiyin.tentative / ts_source`；终稿 `wordbook_hits / learn_suggestions / optimization_skipped`；`usage.speech_ms`；HTTP `/v1/status`、声纹重置 |
+| 扩展 | — | WebSocket 动作 `pair-terminal` / `get-wordbook` / `update-wordbook`；`output.feiyin.tentative / ts_source`；终稿 `wordbook_hits / learn_suggestions / optimization_skipped`；`usage.speech_ms`；HTTP `/v1/status`、声纹重置 |
 
 ## 8. 二期预告（未实现，终端不要依赖）
 
