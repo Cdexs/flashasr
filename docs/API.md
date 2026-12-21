@@ -1,7 +1,7 @@
 # flashasr API 参考
 
 > 面向接入方（第三方 App、输入法、桌面 / 移动客户端）的接口文档。照本文即可从零接入，不需要看服务端源码。
->
+> 
 > - 服务版本：**flashasr 0.1.0**
 > - 协议版本：**1**（连接码 `v=1`，`/v1/status` 返回 `"protocol": 1`）
 > - 文档日期：2026-10-30
@@ -34,33 +34,33 @@ flashasr 是一个跑在用户自己电脑上的**本地实时语音识别服务
 
 ### 1.2 能力
 
-| 能力 | 说明 | 终端能否控制 |
-| --- | --- | --- |
-| 实时识别 | 中文、英文及中英混说；边说边出预览，说完出终稿 | — |
-| 逐词时间戳 | 终稿每个词都有起止毫秒 | — |
-| 热词与用户词库 | 词库（用户词条 + 系统自动学习词条）按 `user_id` 存储在服务端并跨终端共享；客户端可通过 WebSocket 更新用户词条、查询最新词库，也可每段附加临时 `vocabulary` | ✅ `update-wordbook` / `get-wordbook` / `vocabulary` |
-| 数字规整（ITN） | 「三点五公斤」⇒「3.5公斤」 | ✅ 开 / 关 |
-| 标点 | 整段按语义重新打标点；关掉则去掉全部标点 | ✅ 开 / 关 |
-| 去句末标点 | 只去掉末尾标点，句中保留 | ✅ 开 / 关 |
-| 繁简 | 输出简体或繁体 | ✅ 简 / 繁 / 跟服务端 |
-| 输出优化 | 用服务端配置的大模型整理文字（可带输入场景） | ✅ 开 / 关 |
-| 翻译 | 终稿另给一份中↔英译文，方向按内容自动判定 | ✅ 开 / 关（可在说完时才决定） |
-| 同音字纠错、去语气词与口吃重复、无效语音判定 | 固定内置 | ❌ 不可关 |
-| 声纹 | 服务端按 `user_id`（用户维度）累积声纹，同一用户跨电脑/手机共享同一份声纹，攒够后自动滤掉旁人声音 | ✅ 可重置（§7.2） |
+| 能力                     | 说明                                                                                               | 终端能否控制                                              |
+| ---------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------- |
+| 实时识别                   | 中文、英文及中英混说；边说边出预览，说完出终稿                                                                          | —                                                   |
+| 逐词时间戳                  | 终稿每个词都有起止毫秒                                                                                      | —                                                   |
+| 热词与用户词库                | 词库（用户词条 + 系统自动学习词条）按 `user_id` 存储在服务端并跨终端共享；客户端可通过 WebSocket 更新用户词条、查询最新词库，也可每段附加临时 `vocabulary` | ✅ `update-wordbook` / `get-wordbook` / `vocabulary` |
+| 数字规整（ITN）              | 「三点五公斤」⇒「3.5公斤」                                                                                  | ✅ 开 / 关                                             |
+| 标点                     | 整段按语义重新打标点；关掉则去掉全部标点                                                                             | ✅ 开 / 关                                             |
+| 去句末标点                  | 只去掉末尾标点，句中保留                                                                                     | ✅ 开 / 关                                             |
+| 繁简                     | 输出简体或繁体                                                                                          | ✅ 简 / 繁 / 跟服务端                                      |
+| 输出优化                   | 用服务端配置的大模型整理文字（可带输入场景）                                                                           | ✅ 开 / 关                                             |
+| 翻译                     | 终稿另给一份中↔英译文，方向按内容自动判定                                                                            | ✅ 开 / 关（可在说完时才决定）                                   |
+| 同音字纠错、去语气词与口吃重复、无效语音判定 | 固定内置                                                                                             | ❌ 不可关                                               |
+| 声纹                     | 服务端按 `user_id`（用户维度）累积声纹，同一用户跨电脑/手机共享同一份声纹，攒够后自动滤掉旁人声音                                           | ✅ 可重置（§7.2）                                         |
 
 ### 1.3 与阿里云百炼实时识别的关系
 
 flashasr 的 WebSocket 协议**照阿里云百炼实时语音识别的 `run-task` 双工协议**设计：同名动作（`run-task` / `finish-task`）、同名事件（`task-started` / `result-generated` / `task-finished` / `task-failed`）、同名参数（`format`、`sample_rate`、`vocabulary`、`inverse_text_normalization_enabled`、`punctuation_prediction_enabled`、`translation_enabled`），译文结构与百炼 Gummy 的 `output.translations[]` 同形。已经对接过百炼的代码，改动以下几处即可接入：
 
-| 项 | 百炼 | flashasr |
-| --- | --- | --- |
-| 地址 / 凭证 | 固定域名 + API Key | 来自**配对**（连接码 / 二维码 + **6 位数字配对码**），见 §3 |
-| TLS | CA 证书校验 | **TLS 1.3 + 证书指纹钉扎**（自签证书），见 §4 |
-| 用户与终端身份 | 无 | 必须带 `feiyin.user_id / device_id / device_name`（首次远程配对还须带 6 位数字 `feiyin.pair_code`） |
-| 音频格式 | pcm / opus / wav 等，多种采样率 | 只收 **PCM 16 kHz 单声道 16 位** |
-| 句子 | 多句，每句一个 `sentence_id` | 整段一句：`sentence_id` 恒为 1，`text` 每次给**至今全文** |
-| 心跳 | `heartbeat` 参数 | 不支持；用 WebSocket Ping 保活 |
-| 扩展 | — | WebSocket 动作 `pair-terminal` / `get-wordbook` / `update-wordbook`、`output.feiyin.*`、`usage.speech_ms`、HTTP `/v1/status`、声纹重置 |
+| 项       | 百炼                       | flashasr                                                                                                                     |
+| ------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| 地址 / 凭证 | 固定域名 + API Key           | 来自**配对**（连接码 / 二维码 + **6 位数字配对码**），见 §3                                                                                      |
+| TLS     | CA 证书校验                  | **TLS 1.3 + 证书指纹钉扎**（自签证书），见 §4                                                                                              |
+| 用户与终端身份 | 无                        | 必须带 `feiyin.user_id / device_id / device_name`（首次远程配对还须带 6 位数字 `feiyin.pair_code`）                                           |
+| 音频格式    | pcm / opus / wav 等，多种采样率 | 只收 **PCM 16 kHz 单声道 16 位**                                                                                                   |
+| 句子      | 多句，每句一个 `sentence_id`    | 整段一句：`sentence_id` 恒为 1，`text` 每次给**至今全文**                                                                                   |
+| 心跳      | `heartbeat` 参数           | 不支持；用 WebSocket Ping 保活                                                                                                      |
+| 扩展      | —                        | WebSocket 动作 `pair-terminal` / `get-wordbook` / `update-wordbook`、`output.feiyin.*`、`usage.speech_ms`、HTTP `/v1/status`、声纹重置 |
 
 > 扩展字段统一放在 `feiyin` 命名空间下（`parameters.feiyin.*`、`output.feiyin.*`，这是协议的固定字段名）。只认百炼字段的客户端可以直接忽略它们。
 
@@ -76,13 +76,13 @@ flashasr 的 WebSocket 协议**照阿里云百炼实时语音识别的 `run-task
 
 ### 2.1 五步跑通
 
-| 步 | 做什么 | 关键点 |
-| --- | --- | --- |
-| ① 拿连接码 | 在 flashasr 管理界面「添加终端」，得到二维码 / 连接码 `flash-asr://pair?...`；同机程序可直接读本机配对文件（§3.4） | 新 key 须在 **10 分钟内**完成首次识别 |
-| ② TLS + 指纹钉扎 | TCP 连 `主机:端口` → TLS 1.3 握手 → 取服务端证书 DER 算 SHA-256 → 与连接码 `fp` 比对 | **比对通过才能发任何应用数据** |
-| ③ WebSocket 升级 | `GET /`，带 `Authorization: Bearer <key>` | 101 成功；401 / 503 正文是错误码 |
-| ④ `run-task` | 发 JSON，带 `device_id` / `device_name` 与开关参数 | 收到 `task-started` 后才开始发音频 |
-| ⑤ 发音频、收结果 | 二进制帧发 PCM（建议 100 ms / 3200 字节一帧），说完发 `finish-task` | 预览 `sentence_end=false` 反复多条；终稿 `sentence_end=true` 一条；最后 `task-finished` |
+| 步              | 做什么                                                                           | 关键点                                                                       |
+| -------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| ① 拿连接码         | 在 flashasr 管理界面「添加终端」，得到二维码 / 连接码 `flash-asr://pair?...`；同机程序可直接读本机配对文件（§3.4） | 新 key 须在 **10 分钟内**完成首次识别                                                 |
+| ② TLS + 指纹钉扎   | TCP 连 `主机:端口` → TLS 1.3 握手 → 取服务端证书 DER 算 SHA-256 → 与连接码 `fp` 比对              | **比对通过才能发任何应用数据**                                                         |
+| ③ WebSocket 升级 | `GET /`，带 `Authorization: Bearer <key>`                                       | 101 成功；401 / 503 正文是错误码                                                   |
+| ④ `run-task`   | 发 JSON，带 `device_id` / `device_name` 与开关参数                                    | 收到 `task-started` 后才开始发音频                                                 |
+| ⑤ 发音频、收结果      | 二进制帧发 PCM（建议 100 ms / 3200 字节一帧），说完发 `finish-task`                            | 预览 `sentence_end=false` 反复多条；终稿 `sentence_end=true` 一条；最后 `task-finished` |
 
 ### 2.2 最小可运行 Python 示例
 
@@ -168,13 +168,13 @@ with connect(f"ws://{host_hdr}/", sock=tls, compression=None,
 flash-asr://pair?v=1&lan=192.168.1.5:7860&wan=asr.example.com:7860&key=MFRGGZDFMZTWQ2LKNNWG23TPOA&fp=3f9a0c...（64 位十六进制）
 ```
 
-| 字段 | 是否出现 | 格式 | 说明 |
-| --- | --- | --- | --- |
-| `v` | 总是 | `1` | 协议版本。**不是 `1` ⇒ 拒绝并提示用户升级客户端** |
-| `lan` | 总是出现，**值可能为空** | `主机:端口` | 内网地址。服务端找不到可用内网网卡时值为空串（`lan=`） |
-| `wan` | 服务端配置了外网地址才出现 | `主机:端口` | 外网地址（IP 或域名）；IPv6 带方括号，如 `[2001:db8::1]:7860` |
-| `key` | 总是 | 26 个字符 | 终端凭证：16 字节随机数的 RFC 4648 base32（大写、无填充） |
-| `fp` | 总是 | 64 个字符 | 服务端证书指纹：证书 DER 的 SHA-256，**小写**十六进制 |
+| 字段    | 是否出现           | 格式      | 说明                                            |
+| ----- | -------------- | ------- | --------------------------------------------- |
+| `v`   | 总是             | `1`     | 协议版本。**不是 `1` ⇒ 拒绝并提示用户升级客户端**                |
+| `lan` | 总是出现，**值可能为空** | `主机:端口` | 内网地址。服务端找不到可用内网网卡时值为空串（`lan=`）                |
+| `wan` | 服务端配置了外网地址才出现  | `主机:端口` | 外网地址（IP 或域名）；IPv6 带方括号，如 `[2001:db8::1]:7860` |
+| `key` | 总是             | 26 个字符  | 终端凭证：16 字节随机数的 RFC 4648 base32（大写、无填充）        |
+| `fp`  | 总是             | 64 个字符  | 服务端证书指纹：证书 DER 的 SHA-256，**小写**十六进制           |
 
 解析规则（终端须照做）：
 
@@ -206,21 +206,21 @@ openssl s_client -connect 192.168.1.5:7860 -tls1_3 </dev/null 2>/dev/null \
 
 每次配对绑定或首次请求都要在 `feiyin` 对象中携带以下字段（同一条 WebSocket 连接首次鉴权通过后，后续消息可省略并自动沿用）：
 
-| 字段 | 规则 |
-| --- | --- |
-| `user_id` | **必填**。**1～12 位大小写字母 + 数字，且必须以英文字母开头**（正则：`^[A-Za-z][A-Za-z0-9]{0,11}$`，区分大小写）。不合规 ⇒ `InvalidUserId` 并断开连接；已绑定终端后续连接传入的 `user_id` 与首次绑定不一致 ⇒ `UserMismatch` 并断开连接 |
-| `device_id` | **必填**。由前端根据设备 **CPU + 主板序列号**生成的唯一序列号，**最长 32 位**非空白 ASCII 字符，存本地且永久不变。为空或超过 32 位 ⇒ `MissingDeviceInfo` 并断开；与已绑定的设备不一致 ⇒ `DeviceMismatch` 并断开 |
-| `device_name` | **必填**。给服务端管理员看的名字（如「张三的 iPhone」「Gavin-PC」），可随时改；改了下次请求自动更新 |
-| `pair_code` | **首次配对绑定远程终端时必填**。服务端在「添加终端」时与连接码、二维码一道生成的 **6 位数字配对码（`000000`～`999999`）**。首次绑定时必须校验通过（错码或未传 ⇒ `InvalidPairCode` 并断开）；绑定成功后，该终端后续重连无需再传 `pair_code`（本机自动配对终端免 `pair_code`） |
+| 字段            | 规则                                                                                                                                                                         |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `user_id`     | **必填**。**1～12 位大小写字母 + 数字，且必须以英文字母开头**（正则：`^[A-Za-z][A-Za-z0-9]{0,11}$`，区分大小写）。不合规 ⇒ `InvalidUserId` 并断开连接；已绑定终端后续连接传入的 `user_id` 与首次绑定不一致 ⇒ `UserMismatch` 并断开连接          |
+| `device_id`   | **必填**。由前端根据设备 **CPU + 主板序列号**生成的唯一序列号，**最长 32 位**非空白 ASCII 字符，存本地且永久不变。为空或超过 32 位 ⇒ `MissingDeviceInfo` 并断开；与已绑定的设备不一致 ⇒ `DeviceMismatch` 并断开                             |
+| `device_name` | **必填**。给服务端管理员看的名字（如「张三的 iPhone」「Gavin-PC」），可随时改；改了下次请求自动更新                                                                                                                |
+| `pair_code`   | **首次配对绑定远程终端时必填**。服务端在「添加终端」时与连接码、二维码一道生成的 **6 位数字配对码（`000000`～`999999`）**。首次绑定时必须校验通过（错码或未传 ⇒ `InvalidPairCode` 并断开）；绑定成功后，该终端后续重连无需再传 `pair_code`（本机自动配对终端免 `pair_code`） |
 
 ### 3.4 本机配对文件（终端与 flashasr 在同一台电脑）
 
 flashasr 每次启动都会保证有一个「本机终端」，并把它的连接码写到当前用户的配置目录，同机程序读这个文件即可免配对：
 
-| 系统 | 路径 | 权限 |
-| --- | --- | --- |
-| Windows | `%APPDATA%\flashasr\local-pairing.json` | 用户配置目录默认只本人可读 |
-| macOS | `~/Library/Application Support/flashasr/local-pairing.json` | 0600 |
+| 系统      | 路径                                                          | 权限            |
+| ------- | ----------------------------------------------------------- | ------------- |
+| Windows | `%APPDATA%\flashasr\local-pairing.json`                     | 用户配置目录默认只本人可读 |
+| macOS   | `~/Library/Application Support/flashasr/local-pairing.json` | 0600          |
 
 ```json
 {
@@ -230,11 +230,11 @@ flashasr 每次启动都会保证有一个「本机终端」，并把它的连�
 }
 ```
 
-| 字段 | 说明 |
-| --- | --- |
-| `terminal_id` | 本机终端的内部编号（只用于排查） |
-| `uri` | 连接码，按 §3.1 解析；地址固定为 `127.0.0.1:<端口>`，不含 `wan` |
-| `port` | 当前监听端口 |
+| 字段            | 说明                                            |
+| ------------- | --------------------------------------------- |
+| `terminal_id` | 本机终端的内部编号（只用于排查）                              |
+| `uri`         | 连接码，按 §3.1 解析；地址固定为 `127.0.0.1:<端口>`，不含 `wan` |
+| `port`        | 当前监听端口                                        |
 
 本机终端的特殊规则：
 
@@ -246,13 +246,13 @@ flashasr 每次启动都会保证有一个「本机终端」，并把它的连�
 
 ### 3.5 key 与 6 位配对码的生命周期
 
-| 阶段 | 规则 | 终端看到的现象 |
-| --- | --- | --- |
-| 生成 | 管理界面「添加终端」时同时生成 26 位 `key`（进二维码/连接码）与 **6 位数字配对码 `pair_code`**（界面独立展示）；服务端只存二者的 SHA-256 哈希，明文只在这一刻展示 | — |
-| 首次使用时限 | 新 key 须在生成后 **10 分钟内**完成首次绑定（发 `pair-terminal`、`run-task`、`get-wordbook` 或 `update-wordbook`） | 超时 ⇒ `KeyExpired`；服务端定期清理过期 key，清理后再用变成 `InvalidKey` |
+| 阶段       | 规则                                                                                                                                     | 终端看到的现象                                                                                  |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 生成       | 管理界面「添加终端」时同时生成 26 位 `key`（进二维码/连接码）与 **6 位数字配对码 `pair_code`**（界面独立展示）；服务端只存二者的 SHA-256 哈希，明文只在这一刻展示                                   | —                                                                                        |
+| 首次使用时限   | 新 key 须在生成后 **10 分钟内**完成首次绑定（发 `pair-terminal`、`run-task`、`get-wordbook` 或 `update-wordbook`）                                          | 超时 ⇒ `KeyExpired`；服务端定期清理过期 key，清理后再用变成 `InvalidKey`                                     |
 | 绑定（远程终端） | 首次请求时同时校验 `key` + **6 位数字 `pair_code`** + `user_id` + `device_id` + `device_name`；全部通过后永久绑定该 `(user_id, device_id)`，之后重连免传 `pair_code` | 配对码错/缺 ⇒ `InvalidPairCode`；换 `user_id` ⇒ `UserMismatch`；换 `device_id` ⇒ `DeviceMismatch` |
-| 绑定（本机终端） | **免配对码且不绑死单台设备**，见 §3.4 | — |
-| 撤销 | 服务端管理员可随时撤销；在线连接立即断开。若该 `user_id` 下还有其它未撤销终端，用户的声纹与词库保留；若该用户已无任何有效终端，其声纹一并删除 | 进行中的识别先收到 `task-failed`（`KeyRevoked`）再断开；之后握手 ⇒ `401 KeyRevoked` |
+| 绑定（本机终端） | **免配对码且不绑死单台设备**，见 §3.4                                                                                                                | —                                                                                        |
+| 撤销       | 服务端管理员可随时撤销；在线连接立即断开。若该 `user_id` 下还有其它未撤销终端，用户的声纹与词库保留；若该用户已无任何有效终端，其声纹一并删除                                                           | 进行中的识别先收到 `task-failed`（`KeyRevoked`）再断开；之后握手 ⇒ `401 KeyRevoked`                         |
 
 `InvalidKey`、`KeyExpired`、`KeyRevoked`、`InvalidPairCode`、`UserMismatch`、`DeviceMismatch` 都应提示用户核对配对码或「**需要重新配对**」，**不要自动重试**（每次失败都计入 IP 锁定，见 §4.3）。
 
@@ -293,32 +293,32 @@ key 放在升级请求的 `Authorization` 头里。**先发请求再验指纹，
 
 ### 4.3 IP 锁定
 
-| 规则 | 值 |
-| --- | --- |
-| 触发 | 同一来源 IP **连续 5 次**鉴权失败 |
-| 锁定时长 | **10 分钟** |
-| 锁定期间 | 该 IP 的新连接在 TCP 层被直接断开（连 TLS 握手都不做），终端看到的是「连接被重置 / 握手失败」 |
-| 计为失败 | 升级请求没带 key / key 无效 / 过期 / 已撤销 / 本机 key 从非回环地址来；`run-task` 时的 `MissingDeviceInfo`、`DeviceMismatch` 及上述 key 错误；HTTP 接口返回 401 |
-| 不计为失败 | `503 ServicePaused`；`InvalidParameter`、`UnsupportedFormat` 等参数错误 |
-| 清零 | 该 IP 某次 `run-task` 鉴权成功；或锁定期满后重新计数 |
+| 规则    | 值                                                                                                                           |
+| ----- | --------------------------------------------------------------------------------------------------------------------------- |
+| 触发    | 同一来源 IP **连续 5 次**鉴权失败                                                                                                      |
+| 锁定时长  | **10 分钟**                                                                                                                   |
+| 锁定期间  | 该 IP 的新连接在 TCP 层被直接断开（连 TLS 握手都不做），终端看到的是「连接被重置 / 握手失败」                                                                     |
+| 计为失败  | 升级请求没带 key / key 无效 / 过期 / 已撤销 / 本机 key 从非回环地址来；`run-task` 时的 `MissingDeviceInfo`、`DeviceMismatch` 及上述 key 错误；HTTP 接口返回 401 |
+| 不计为失败 | `503 ServicePaused`；`InvalidParameter`、`UnsupportedFormat` 等参数错误                                                            |
+| 清零    | 该 IP 某次 `run-task` 鉴权成功；或锁定期满后重新计数                                                                                          |
 
 > 注意：只有 `run-task` 鉴权成功才清零计数，单纯升级成功或 `/v1/status` 成功不清零。程序 bug（如漏传 `device_id`）连续重试 5 次也会被锁 10 分钟。
 
 ### 4.4 连接规则
 
-| 项 | 值 |
-| --- | --- |
-| 默认端口 | `7860`（服务端可改，以连接码为准） |
-| 握手时限 | TLS 握手 + WebSocket 升级（或 HTTP 请求头）须在 **10 秒**内完成，否则断开 |
-| 空闲超时 | **60 秒**收不到终端任何消息（音频、文本、Ping、Pong 都算）⇒ 服务端断开。服务端不主动发 Ping，计时只看终端发来的消息 |
-| 保活建议 | 连接期间每 **≤ 30 秒**发一次 WebSocket Ping；**等终稿期间也要发**（开了翻译时，离线翻译模型首次加载可能要几十秒） |
-| 单条消息上限 | 1 MiB（1,048,576 字节，含单帧上限）；超过 ⇒ 连接被断开 |
-| 压缩 | 不支持 `permessage-deflate`（服务端不协商），客户端建议关闭 |
-| 子协议 | 无，不要带 `Sec-WebSocket-Protocol` |
-| 同时在线连接上限 | **64**（整个服务）；满了新连接在 TCP 层被直接断开，不排队 |
-| 每连接并发 | 同一连接**同一时刻只能有一段识别**；收到 `task-finished` / `task-failed` 后才能发下一个 `run-task`。要多路并发就开多条连接 |
-| 识别通道 | 服务端同时进行的识别段数受硬件限制，满了 ⇒ `ServiceBusy` |
-| 服务端主动断开 | 撤销、鉴权失败、空闲超时、超大消息、服务端退出 |
+| 项        | 值                                                                                     |
+| -------- | ------------------------------------------------------------------------------------- |
+| 默认端口     | `7860`（服务端可改，以连接码为准）                                                                  |
+| 握手时限     | TLS 握手 + WebSocket 升级（或 HTTP 请求头）须在 **10 秒**内完成，否则断开                                  |
+| 空闲超时     | **60 秒**收不到终端任何消息（音频、文本、Ping、Pong 都算）⇒ 服务端断开。服务端不主动发 Ping，计时只看终端发来的消息                 |
+| 保活建议     | 连接期间每 **≤ 30 秒**发一次 WebSocket Ping；**等终稿期间也要发**（开了翻译时，离线翻译模型首次加载可能要几十秒）               |
+| 单条消息上限   | 1 MiB（1,048,576 字节，含单帧上限）；超过 ⇒ 连接被断开                                                  |
+| 压缩       | 不支持 `permessage-deflate`（服务端不协商），客户端建议关闭                                              |
+| 子协议      | 无，不要带 `Sec-WebSocket-Protocol`                                                        |
+| 同时在线连接上限 | **64**（整个服务）；满了新连接在 TCP 层被直接断开，不排队                                                    |
+| 每连接并发    | 同一连接**同一时刻只能有一段识别**；收到 `task-finished` / `task-failed` 后才能发下一个 `run-task`。要多路并发就开多条连接 |
+| 识别通道     | 服务端同时进行的识别段数受硬件限制，满了 ⇒ `ServiceBusy`                                                  |
+| 服务端主动断开  | 撤销、鉴权失败、空闲超时、超大消息、服务端退出                                                               |
 
 ---
 
@@ -339,14 +339,14 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 - **路径不限**（服务端不看路径，建议 `/`；`/v1/status` 与 `/v1/profile/voiceprint/reset` 两个路径保留给 HTTP 接口，见 §7）。
 - `Authorization` 的方案名 `Bearer` 大小写不限；key 用 §3.2 规整后的形式（不规整也能认，服务端会再规整一次）。
 
-| 结果 | 正文 | 含义 | 终端处理 |
-| --- | --- | --- | --- |
-| `101 Switching Protocols` | — | 成功 | 进入 §5.2 |
-| `401` | `InvalidKey` | 没带 key / key 不存在 / 本机 key 从非回环地址来 | 提示重新配对，不重试 |
-| `401` | `KeyExpired` | 新 key 超过 10 分钟未完成首次识别 | 提示重新配对，不重试 |
-| `401` | `KeyRevoked` | key 已撤销 | 提示重新配对，不重试 |
-| `503` | `ServicePaused` | 服务端暂停接入（暂停优先于 key 检查） | 提示「对方已暂停」，稍后再试 |
-| TCP 被直接断 / TLS 握手失败 | — | IP 被锁定、连接数满、非 TLS 1.3，或网络不通 | **不要循环重连** |
+| 结果                        | 正文              | 含义                                | 终端处理           |
+| ------------------------- | --------------- | --------------------------------- | -------------- |
+| `101 Switching Protocols` | —               | 成功                                | 进入 §5.2        |
+| `401`                     | `InvalidKey`    | 没带 key / key 不存在 / 本机 key 从非回环地址来 | 提示重新配对，不重试     |
+| `401`                     | `KeyExpired`    | 新 key 超过 10 分钟未完成首次识别             | 提示重新配对，不重试     |
+| `401`                     | `KeyRevoked`    | key 已撤销                           | 提示重新配对，不重试     |
+| `503`                     | `ServicePaused` | 服务端暂停接入（暂停优先于 key 检查）             | 提示「对方已暂停」，稍后再试 |
+| TCP 被直接断 / TLS 握手失败       | —               | IP 被锁定、连接数满、非 TLS 1.3，或网络不通       | **不要循环重连**     |
 
 被拒时正文是纯文本错误码（ASCII，很短）。有 `Content-Length` 就按它读；没有就读到连接关闭。
 
@@ -407,44 +407,44 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 
 #### 字段表
 
-| 字段 | 类型 | 必填 | 缺省 | 说明 |
-| --- | --- | --- | --- | --- |
-| `header.action` | string | ✅ | — | 固定 `run-task` |
-| `header.task_id` | string | ✅ | — | 本段识别的编号，每段新生成（建议 32 位十六进制 UUID）。空或缺 ⇒ `InvalidParameter` |
-| `header.streaming` | string | | — | 忽略（照百炼写 `duplex` 即可） |
-| `payload.task_group` / `task` / `function` / `model` / `input` | — | | — | 忽略（保留是为了与百炼代码通用） |
-| `parameters.format` | string | | `"pcm"` | 只收 `pcm`（大小写不限），其它 ⇒ `UnsupportedFormat` |
-| `parameters.sample_rate` | integer | | `16000` | 只收 `16000`，其它 ⇒ `UnsupportedFormat` |
-| `parameters.inverse_text_normalization_enabled` | boolean | | `true` | 数字规整（ITN）：「三点五公斤」⇒「3.5公斤」，「一百二十」⇒「120」 |
-| `parameters.punctuation_prediction_enabled` | boolean | | `true` | 标点。`true` ⇒ 终稿整段按语义重新打标点；`false` ⇒ 预览、终稿、译文**全部去掉标点** |
-| `parameters.translation_enabled` | boolean | | `false` | 终稿另给一份译文（§5.7）。方向按内容自动判定，不可指定。可在 `finish-task` 里改（§5.5） |
-| `parameters.vocabulary` | string[] 或 object | | 无 | 额外热词（与服务端存储在该 `user_id` 下的用户词库和系统词库自动合并），见下文「热词规则」 |
-| `parameters.feiyin.user_id` | string | ✅ | — | 用户 ID，§3.3（1～12 位大小写字母+数字，且必须以字母开头）。不合规 ⇒ `InvalidUserId` 并断开；与已绑用户不符 ⇒ `UserMismatch` 并断开 |
-| `parameters.feiyin.device_id` | string | ✅ | — | 设备唯一序列号，§3.3（由前端根据 CPU+主板序列号生成，1～32 位）。为空或超 32 位 ⇒ `MissingDeviceInfo` 并断开 |
-| `parameters.feiyin.device_name` | string | ✅ | — | 设备名称，§3.3。去空白后为空 ⇒ `MissingDeviceInfo` 并断开 |
-| `parameters.feiyin.pair_code` | string | 首次 | — | 6 位数字配对码，§3.3（首次配对绑定远程终端时必填；已绑定终端或本机终端免填）。缺失或错误 ⇒ `InvalidPairCode` 并断开 |
-| `parameters.feiyin.output_optimization_enabled` | boolean | | `false` | 输出优化：用服务端配置的大模型整理文字。服务端没配大模型 ⇒ 跳过、照常出结果，并在终稿标明（`optimization_skipped`）。与翻译的关系见 §6.3 |
-| `parameters.feiyin.strip_trailing_punct` | boolean | | `false` | 去掉终稿句末标点（句中保留）。只作用于原文，不作用于译文 |
-| `parameters.feiyin.chinese_script` | string | | 跟服务端设置 | `"simplified"`（简体）/ `"traditional"`（繁体），大小写与首尾空白不限；其它值或缺省 ⇒ 跟服务端设置 |
-| `parameters.feiyin.word_times` | boolean | | `true` | 终稿 `words` 是否要精确逐字时间。`false` ⇒ 说完后最后一段不再做强制对齐，终稿约快 0.25 秒，但最后一段的逐字时间改为估算（文字不变）。只要文字、不用时间（如输入法）时建议传 `false`；做字幕等需要准确时间时保持缺省 |
-| `parameters.feiyin.scene` | object | | 场景未知 | 输入场景，供输出优化 / 大模型翻译调整写法。不是对象或解析失败 ⇒ 视为未知 |
-| `parameters.feiyin.scene.kind` | string | | `""` | 见下方场景取值表 |
-| `parameters.feiyin.scene.style_hint` | string | | `""` | 自由文字风格提示，如「正式」「口语、简短」 |
-| `parameters.feiyin.scene.multiline_safe` | boolean | | `false` | 目标输入框能否接受换行（决定输出优化是否可分段） |
+| 字段                                                             | 类型                | 必填  | 缺省      | 说明                                                                                                                         |
+| -------------------------------------------------------------- | ----------------- | --- | ------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `header.action`                                                | string            | ✅   | —       | 固定 `run-task`                                                                                                              |
+| `header.task_id`                                               | string            | ✅   | —       | 本段识别的编号，每段新生成（建议 32 位十六进制 UUID）。空或缺 ⇒ `InvalidParameter`                                                                   |
+| `header.streaming`                                             | string            |     | —       | 忽略（照百炼写 `duplex` 即可）                                                                                                       |
+| `payload.task_group` / `task` / `function` / `model` / `input` | —                 |     | —       | 忽略（保留是为了与百炼代码通用）                                                                                                           |
+| `parameters.format`                                            | string            |     | `"pcm"` | 只收 `pcm`（大小写不限），其它 ⇒ `UnsupportedFormat`                                                                                   |
+| `parameters.sample_rate`                                       | integer           |     | `16000` | 只收 `16000`，其它 ⇒ `UnsupportedFormat`                                                                                        |
+| `parameters.inverse_text_normalization_enabled`                | boolean           |     | `true`  | 数字规整（ITN）：「三点五公斤」⇒「3.5公斤」，「一百二十」⇒「120」                                                                                     |
+| `parameters.punctuation_prediction_enabled`                    | boolean           |     | `true`  | 标点。`true` ⇒ 终稿整段按语义重新打标点；`false` ⇒ 预览、终稿、译文**全部去掉标点**                                                                      |
+| `parameters.translation_enabled`                               | boolean           |     | `false` | 终稿另给一份译文（§5.7）。方向按内容自动判定，不可指定。可在 `finish-task` 里改（§5.5）                                                                    |
+| `parameters.vocabulary`                                        | string[] 或 object |     | 无       | 额外热词（与服务端存储在该 `user_id` 下的用户词库和系统词库自动合并），见下文「热词规则」                                                                         |
+| `parameters.feiyin.user_id`                                    | string            | ✅   | —       | 用户 ID，§3.3（1～12 位大小写字母+数字，且必须以字母开头）。不合规 ⇒ `InvalidUserId` 并断开；与已绑用户不符 ⇒ `UserMismatch` 并断开                                 |
+| `parameters.feiyin.device_id`                                  | string            | ✅   | —       | 设备唯一序列号，§3.3（由前端根据 CPU+主板序列号生成，1～32 位）。为空或超 32 位 ⇒ `MissingDeviceInfo` 并断开                                                 |
+| `parameters.feiyin.device_name`                                | string            | ✅   | —       | 设备名称，§3.3。去空白后为空 ⇒ `MissingDeviceInfo` 并断开                                                                                 |
+| `parameters.feiyin.pair_code`                                  | string            | 首次  | —       | 6 位数字配对码，§3.3（首次配对绑定远程终端时必填；已绑定终端或本机终端免填）。缺失或错误 ⇒ `InvalidPairCode` 并断开                                                    |
+| `parameters.feiyin.output_optimization_enabled`                | boolean           |     | `false` | 输出优化：用服务端配置的大模型整理文字。服务端没配大模型 ⇒ 跳过、照常出结果，并在终稿标明（`optimization_skipped`）。与翻译的关系见 §6.3                                        |
+| `parameters.feiyin.strip_trailing_punct`                       | boolean           |     | `false` | 去掉终稿句末标点（句中保留）。只作用于原文，不作用于译文                                                                                               |
+| `parameters.feiyin.chinese_script`                             | string            |     | 跟服务端设置  | `"simplified"`（简体）/ `"traditional"`（繁体），大小写与首尾空白不限；其它值或缺省 ⇒ 跟服务端设置                                                         |
+| `parameters.feiyin.word_times`                                 | boolean           |     | `true`  | 终稿 `words` 是否要精确逐字时间。`false` ⇒ 说完后最后一段不再做强制对齐，终稿约快 0.25 秒，但最后一段的逐字时间改为估算（文字不变）。只要文字、不用时间（如输入法）时建议传 `false`；做字幕等需要准确时间时保持缺省 |
+| `parameters.feiyin.scene`                                      | object            |     | 场景未知    | 输入场景，供输出优化 / 大模型翻译调整写法。不是对象或解析失败 ⇒ 视为未知                                                                                    |
+| `parameters.feiyin.scene.kind`                                 | string            |     | `""`    | 见下方场景取值表                                                                                                                   |
+| `parameters.feiyin.scene.style_hint`                           | string            |     | `""`    | 自由文字风格提示，如「正式」「口语、简短」                                                                                                      |
+| `parameters.feiyin.scene.multiline_safe`                       | boolean           |     | `false` | 目标输入框能否接受换行（决定输出优化是否可分段）                                                                                                   |
 
 不认识的参数（如百炼的 `translation_target_languages`、`heartbeat`、`language_hints`）一律忽略。
 
 #### `scene.kind` 取值
 
-| 取值（大小写不限） | 场景 | 也接受的写法 |
-| --- | --- | --- |
-| `chat` | 聊天 / 即时通讯 | — |
-| `agent` | 与 AI 助手 / 编程智能体对话 | `ai_agent`、`ai-agent`、`coding_agent` |
-| `email` | 邮件 | — |
-| `doc` | 文档编辑 | — |
-| `ide_terminal` | 代码编辑器 / 终端 | `ide-terminal`、`ide/terminal` |
-| `browser` | 浏览器 | — |
-| 其它 / 空 | 未知场景 | — |
+| 取值（大小写不限）      | 场景                | 也接受的写法                               |
+| -------------- | ----------------- | ------------------------------------ |
+| `chat`         | 聊天 / 即时通讯         | —                                    |
+| `agent`        | 与 AI 助手 / 编程智能体对话 | `ai_agent`、`ai-agent`、`coding_agent` |
+| `email`        | 邮件                | —                                    |
+| `doc`          | 文档编辑              | —                                    |
+| `ide_terminal` | 代码编辑器 / 终端        | `ide-terminal`、`ide/terminal`        |
+| `browser`      | 浏览器               | —                                    |
+| 其它 / 空         | 未知场景              | —                                    |
 
 > **隐私**：不要传窗口标题、程序名等信息，协议也没有对应字段。
 
@@ -466,12 +466,12 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 
 ### 5.4 二进制音频帧（终端 → 服务端）
 
-| 项 | 要求 |
-| --- | --- |
-| 编码 | PCM，**16 kHz、单声道、16 位有符号、小端**，裸数据，**不带 WAV 头** |
-| 帧长 | 建议每帧 **100 ms = 3200 字节**；帧长可以不固定，但须为偶数字节，单帧 ≤ 1 MiB |
-| 节奏 | 建议**按实时节奏**发送。服务端每段识别的音频缓冲约 256 帧，远快于实时发送（如一次性灌入长文件）时超出部分会被**丢弃** |
-| 时机 | 收到 `task-started` 后开始发；`finish-task` 后不要再发 |
+| 项      | 要求                                                                       |
+| ------ | ------------------------------------------------------------------------ |
+| 编码     | PCM，**16 kHz、单声道、16 位有符号、小端**，裸数据，**不带 WAV 头**                           |
+| 帧长     | 建议每帧 **100 ms = 3200 字节**；帧长可以不固定，但须为偶数字节，单帧 ≤ 1 MiB                     |
+| 节奏     | 建议**按实时节奏**发送。服务端每段识别的音频缓冲约 256 帧，远快于实时发送（如一次性灌入长文件）时超出部分会被**丢弃**        |
+| 时机     | 收到 `task-started` 后开始发；`finish-task` 后不要再发                               |
 | 被丢弃的音频 | 没有进行中的识别时（`run-task` 之前、`task-finished` / `task-failed` 之后）发来的音频直接丢弃，不报错 |
 
 采样率不是 16 kHz 的设备（如 44.1 / 48 kHz）需要终端自己重采样、混成单声道后再发。
@@ -494,11 +494,11 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 }
 ```
 
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `header.action` | string | ✅ | 固定 `finish-task` |
-| `header.task_id` | string | ✅ | 必须等于进行中识别的 `task_id` |
-| `payload.parameters.translation_enabled` | boolean | | 终稿阶段最终的翻译开关 |
+| 字段                                       | 类型      | 必填  | 说明                   |
+| ---------------------------------------- | ------- | --- | -------------------- |
+| `header.action`                          | string  | ✅   | 固定 `finish-task`     |
+| `header.task_id`                         | string  | ✅   | 必须等于进行中识别的 `task_id` |
+| `payload.parameters.translation_enabled` | boolean |     | 终稿阶段最终的翻译开关          |
 
 - `task_id` 对不上 / 没有进行中的识别 ⇒ `task-failed`（`InvalidParameter`，`error_message` = `no such task`），**连接保持**。
 - 发完继续收事件，直到 `task-finished` 或 `task-failed`。等待期间请照常发 Ping 保活（§4.4）。
@@ -721,60 +721,60 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 
 #### 字段表：`payload.output.sentence`
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `sentence_id` | integer | 恒为 `1`（整段一句） |
-| `text` | string | **本段识别至今的全文**（不是增量）。每条预览都**整体替换**上一条，不要拼接。终稿可能是空串（没听到有效语音，或只有「嗯」「啊」之类） |
-| `sentence_end` | boolean | `false` = 预览，后面还会变；`true` = 终稿 |
-| `begin_time` | integer | 首词起点（毫秒）；没有词时为 `0` |
-| `end_time` | integer \| null | 末词终点（毫秒）；没有词时为 `null` |
-| `words` | array | 逐词时间，见下表；没有时间时为空数组 |
+| 字段             | 类型              | 说明                                                                     |
+| -------------- | --------------- | ---------------------------------------------------------------------- |
+| `sentence_id`  | integer         | 恒为 `1`（整段一句）                                                           |
+| `text`         | string          | **本段识别至今的全文**（不是增量）。每条预览都**整体替换**上一条，不要拼接。终稿可能是空串（没听到有效语音，或只有「嗯」「啊」之类） |
+| `sentence_end` | boolean         | `false` = 预览，后面还会变；`true` = 终稿                                         |
+| `begin_time`   | integer         | 首词起点（毫秒）；没有词时为 `0`                                                     |
+| `end_time`     | integer \| null | 末词终点（毫秒）；没有词时为 `null`                                                  |
+| `words`        | array           | 逐词时间，见下表；没有时间时为空数组                                                     |
 
 `words[]` 每项：
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `begin_time` / `end_time` | integer | 毫秒，**相对本段第一帧音频** |
-| `text` | string | 词文本。中文一字一词；连写的英文 / 数字合成一词（如 `3.5`、`hello`） |
-| `punctuation` | string | 挂在该词后面的标点与空格（可能为空串） |
+| 字段                        | 类型      | 说明                                         |
+| ------------------------- | ------- | ------------------------------------------ |
+| `begin_time` / `end_time` | integer | 毫秒，**相对本段第一帧音频**                           |
+| `text`                    | string  | 词文本。中文一字一词；连写的英文 / 数字合成一词（如 `3.5`、`hello`） |
+| `punctuation`             | string  | 挂在该词后面的标点与空格（可能为空串）                        |
 
 保证：所有词的 `text + punctuation` 依次拼接**逐字符等于** `sentence.text`（空格也挂在词上）。
 
 #### 字段表：`payload.output.feiyin`（扩展，可忽略）
 
-| 字段 | 类型 | 出现时机 | 说明 |
-| --- | --- | --- | --- |
-| `tentative` | integer | 总是 | 预览里 `text` **末尾**还没稳定的字符数（建议浅色显示）；终稿恒 `0` |
-| `ts_source` | string[] | 总是 | 与 `words` 一一对应的时间来源：`aligned`（强制对齐，准）/ `rough`（识别模型自带，粗）/ `estimated`（插值估算）。终稿每个词都有时间，补不出的标 `estimated` |
-| `wordbook_hits` | string[] | 仅终稿，非空时 | `vocabulary` 中出现在终稿 `text` 里的词（区分大小写的子串匹配；去重；按 `vocabulary` 顺序）。终端可据此统计词库命中 |
-| `learn_suggestions` | string[] | 仅终稿，非空时 | 输出优化建议加进词库的词（只有输出优化由大模型做成时才可能有）。是否加入由终端 / 用户决定 |
-| `optimization_skipped` | string | 仅终稿，要了输出优化但没做成时 | `llm_not_configured`：服务端没启用大模型或没填地址 / key；`llm_failed`：调用失败或返回空。此时终稿是不经大模型的结果 |
+| 字段                     | 类型       | 出现时机            | 说明                                                                                                      |
+| ---------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------- |
+| `tentative`            | integer  | 总是              | 预览里 `text` **末尾**还没稳定的字符数（建议浅色显示）；终稿恒 `0`                                                               |
+| `ts_source`            | string[] | 总是              | 与 `words` 一一对应的时间来源：`aligned`（强制对齐，准）/ `rough`（识别模型自带，粗）/ `estimated`（插值估算）。终稿每个词都有时间，补不出的标 `estimated` |
+| `wordbook_hits`        | string[] | 仅终稿，非空时         | `vocabulary` 中出现在终稿 `text` 里的词（区分大小写的子串匹配；去重；按 `vocabulary` 顺序）。终端可据此统计词库命中                             |
+| `learn_suggestions`    | string[] | 仅终稿，非空时         | 输出优化建议加进词库的词（只有输出优化由大模型做成时才可能有）。是否加入由终端 / 用户决定                                                          |
+| `optimization_skipped` | string   | 仅终稿，要了输出优化但没做成时 | `llm_not_configured`：服务端没启用大模型或没填地址 / key；`llm_failed`：调用失败或返回空。此时终稿是不经大模型的结果                           |
 
 没有值的可选字段**不出现**（不是 `null` 或空数组）。
 
 #### 字段表：`payload.output.translations`（仅终稿、翻译开启且成功时）
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `sentence_id` | integer | 恒为 `1` |
-| `lang` | string | `en`（原文含汉字时）或 `zh`（原文不含汉字时） |
-| `text` | string | 译文；不带逐词时间 |
-| `sentence_end` | boolean | 恒为 `true` |
+| 字段             | 类型      | 说明                          |
+| -------------- | ------- | --------------------------- |
+| `sentence_id`  | integer | 恒为 `1`                      |
+| `lang`         | string  | `en`（原文含汉字时）或 `zh`（原文不含汉字时） |
+| `text`         | string  | 译文；不带逐词时间                   |
+| `sentence_end` | boolean | 恒为 `true`                   |
 
 翻译失败、终稿为空、或没开翻译 ⇒ **没有** `translations` 键，原文照常。
 
 #### 预览与终稿的区别
 
-| | 预览 | 终稿 |
-| --- | --- | --- |
-| 条数 | 多条，随说随出 | 一条 |
-| `sentence_end` | `false` | `true` |
-| 文字处理 | 只做同音字纠错、数字规整、关标点时去标点 | 全部节点（§6） |
-| 标点 | 可能有也可能没有，以终稿为准 | 按参数处理后的最终标点 |
-| `words` | 粗略时间，可能为空数组 | 每个词都有时间 |
-| `tentative` | ≥ 0 | 0 |
-| 扩展字段 / 译文 | 无 | 按需出现 |
-| `usage` | `null` | `null`（用量在 `task-finished` 里） |
+|                | 预览                   | 终稿                            |
+| -------------- | -------------------- | ----------------------------- |
+| 条数             | 多条，随说随出              | 一条                            |
+| `sentence_end` | `false`              | `true`                        |
+| 文字处理           | 只做同音字纠错、数字规整、关标点时去标点 | 全部节点（§6）                      |
+| 标点             | 可能有也可能没有，以终稿为准       | 按参数处理后的最终标点                   |
+| `words`        | 粗略时间，可能为空数组          | 每个词都有时间                       |
+| `tentative`    | ≥ 0                  | 0                             |
+| 扩展字段 / 译文      | 无                    | 按需出现                          |
+| `usage`        | `null`               | `null`（用量在 `task-finished` 里） |
 
 #### 5.7.4 `task-finished`
 
@@ -785,9 +785,9 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 }
 ```
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `usage.duration` | integer | 本段收到的音频秒数，**向上取整** |
+| 字段                | 类型      | 说明                                            |
+| ----------------- | ------- | --------------------------------------------- |
+| `usage.duration`  | integer | 本段收到的音频秒数，**向上取整**                            |
 | `usage.speech_ms` | integer | 去掉静音后的有效语音毫秒数；服务端语音检测不可用时等于整段音频长度。终端可直接用于用量统计 |
 
 之后可以在同一连接发下一个 `run-task`。
@@ -807,9 +807,9 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 }
 ```
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `header.error_code` | string | 机器可读错误码，见 §8。**按它做判断** |
+| 字段                     | 类型     | 说明                                                         |
+| ---------------------- | ------ | ---------------------------------------------------------- |
+| `header.error_code`    | string | 机器可读错误码，见 §8。**按它做判断**                                     |
 | `header.error_message` | string | 补充说明（英文短语，如 `missing task_id`、`no such task`），只用于日志，内容可能变化 |
 
 本段识别随之结束。是否断开连接见 §8。
@@ -822,26 +822,26 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 
 终稿依次经过以下节点（预览只做其中第 3、4 步和「标点关时全部去掉」）：
 
-| 顺序 | 节点 | 受哪个参数控制 |
-| --- | --- | --- |
-| 1 | 去语气词与口吃重复；繁简规整 | 固定开；繁简跟 `chinese_script` |
-| 2 | 先去掉识别出的标点，留给第 8 步统一重打 | 仅 `punctuation_prediction_enabled = true` 时 |
-| 3 | 无效语音判定：只剩语气词 ⇒ 终稿为空串，后续全部跳过（也不翻译） | 固定开 |
-| 4 | 同音字纠错 | 固定开 |
-| 5 | 数字规整（ITN） | `inverse_text_normalization_enabled` |
-| 6 | 输出优化（大模型）；没做（没要 / 没配 / 失败）⇒ 繁简转换 + 英文大小写规整 | `feiyin.output_optimization_enabled`（开翻译时不在这一步做，见 §6.3） |
-| 7 | 单位符号补充规整 | `inverse_text_normalization_enabled` |
-| 8 | 补标点：已有标点则保留；日文 / 韩文用专用规则；其余用标点模型按语义整段重打 | `punctuation_prediction_enabled = true` 且第 6 步**不是**大模型做成的（大模型已经打好标点） |
-| 9 | 标点收尾（见下表） | `punctuation_prediction_enabled`、`feiyin.strip_trailing_punct` |
-| 10 | 翻译（另出一份，不改原文） | `translation_enabled`（`finish-task` 可覆盖） |
+| 顺序  | 节点                                         | 受哪个参数控制                                                               |
+| --- | ------------------------------------------ | --------------------------------------------------------------------- |
+| 1   | 去语气词与口吃重复；繁简规整                             | 固定开；繁简跟 `chinese_script`                                              |
+| 2   | 先去掉识别出的标点，留给第 8 步统一重打                      | 仅 `punctuation_prediction_enabled = true` 时                           |
+| 3   | 无效语音判定：只剩语气词 ⇒ 终稿为空串，后续全部跳过（也不翻译）          | 固定开                                                                   |
+| 4   | 同音字纠错                                      | 固定开                                                                   |
+| 5   | 数字规整（ITN）                                  | `inverse_text_normalization_enabled`                                  |
+| 6   | 输出优化（大模型）；没做（没要 / 没配 / 失败）⇒ 繁简转换 + 英文大小写规整 | `feiyin.output_optimization_enabled`（开翻译时不在这一步做，见 §6.3）               |
+| 7   | 单位符号补充规整                                   | `inverse_text_normalization_enabled`                                  |
+| 8   | 补标点：已有标点则保留；日文 / 韩文用专用规则；其余用标点模型按语义整段重打    | `punctuation_prediction_enabled = true` 且第 6 步**不是**大模型做成的（大模型已经打好标点） |
+| 9   | 标点收尾（见下表）                                  | `punctuation_prediction_enabled`、`feiyin.strip_trailing_punct`        |
+| 10  | 翻译（另出一份，不改原文）                              | `translation_enabled`（`finish-task` 可覆盖）                              |
 
 第 9 步「标点收尾」：
 
-| `punctuation_prediction_enabled` | `strip_trailing_punct` | 结果 |
-| --- | --- | --- |
-| `false` | 任意 | 去掉全部标点 |
-| `true` | `true` | 去掉句末标点，句中保留 |
-| `true` | `false` | 短句（≤ 5 个单位：每个汉字 / 假名算 1，每个连写的英文词或数字算 1）去掉句末标点；更长的保留 |
+| `punctuation_prediction_enabled` | `strip_trailing_punct` | 结果                                                  |
+| -------------------------------- | ---------------------- | --------------------------------------------------- |
+| `false`                          | 任意                     | 去掉全部标点                                              |
+| `true`                           | `true`                 | 去掉句末标点，句中保留                                         |
+| `true`                           | `false`                | 短句（≤ 5 个单位：每个汉字 / 假名算 1，每个连写的英文词或数字算 1）去掉句末标点；更长的保留 |
 
 译文也做一遍标点收尾：标点关 ⇒ 全部去掉；标点开 ⇒ 短译文去句末标点；`strip_trailing_punct` 不作用于译文。
 
@@ -855,12 +855,12 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 
 ### 6.3 输出优化与翻译的组合
 
-| 输出优化 | 翻译 | 原文（`sentence.text`） | 译文（`translations`） | 终稿扩展字段 |
-| --- | --- | --- | --- | --- |
-| 关 | 关 | 本地处理 | — | 可能有 `wordbook_hits` |
-| 开 | 关 | 大模型优化；没配 / 失败 ⇒ 退回本地处理 | — | 可能有 `learn_suggestions`；没做成时有 `optimization_skipped` |
-| 关 | 开 | 本地处理 | 离线翻译模型 | — |
-| 开 | 开 | 本地处理（**原文不再单独过大模型**） | 大模型一次完成「优化 + 翻译」；不可用时退回离线翻译 | **不会**出现 `learn_suggestions` 与 `optimization_skipped` |
+| 输出优化 | 翻译  | 原文（`sentence.text`）    | 译文（`translations`）          | 终稿扩展字段                                                |
+| ---- | --- | ---------------------- | --------------------------- | ----------------------------------------------------- |
+| 关    | 关   | 本地处理                   | —                           | 可能有 `wordbook_hits`                                   |
+| 开    | 关   | 大模型优化；没配 / 失败 ⇒ 退回本地处理 | —                           | 可能有 `learn_suggestions`；没做成时有 `optimization_skipped`  |
+| 关    | 开   | 本地处理                   | 离线翻译模型                      | —                                                     |
+| 开    | 开   | 本地处理（**原文不再单独过大模型**）   | 大模型一次完成「优化 + 翻译」；不可用时退回离线翻译 | **不会**出现 `learn_suggestions` 与 `optimization_skipped` |
 
 开翻译时每段最多调用一次大模型。判断「开没开翻译」以 `finish-task` 时的最终值为准。
 
@@ -916,18 +916,18 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 }
 ```
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `service` | string | 恒为 `flashasr` |
-| `version` | string | 服务程序版本（语义化版本号） |
-| `protocol` | integer | 协议版本，当前 `1` |
-| `engine_online` | boolean | 识别引擎进程是否在线（崩溃后约 5 秒自动重启，期间为 `false`） |
-| `local_realtime_ready` | boolean | 识别模型是否已加载完。`false` 时 `run-task` 会得到 `ModelNotReady` |
-| `llm_configured` | boolean | 服务端是否启用大模型并填了地址和 key（输出优化可用） |
-| `paused` | boolean | 服务端是否暂停接入。`true` 时新的升级请求得到 `503`，`run-task` 得到 `ServicePaused` |
-| `max_sessions` | integer | 服务端能同时进行的识别路数上限（所有终端合计）。模型没加载完 / 引擎不在线时为 `0` |
-| `active_sessions` | integer | 此刻正在进行的识别路数（所有终端合计） |
-| `free_sessions` | integer | `max_sessions - active_sessions`（不小于 0）。为 `0` 时新的 `run-task` 多半会得到 `ServiceBusy` |
+| 字段                     | 类型      | 说明                                                                               |
+| ---------------------- | ------- | -------------------------------------------------------------------------------- |
+| `service`              | string  | 恒为 `flashasr`                                                                    |
+| `version`              | string  | 服务程序版本（语义化版本号）                                                                   |
+| `protocol`             | integer | 协议版本，当前 `1`                                                                      |
+| `engine_online`        | boolean | 识别引擎进程是否在线（崩溃后约 5 秒自动重启，期间为 `false`）                                             |
+| `local_realtime_ready` | boolean | 识别模型是否已加载完。`false` 时 `run-task` 会得到 `ModelNotReady`                              |
+| `llm_configured`       | boolean | 服务端是否启用大模型并填了地址和 key（输出优化可用）                                                     |
+| `paused`               | boolean | 服务端是否暂停接入。`true` 时新的升级请求得到 `503`，`run-task` 得到 `ServicePaused`                   |
+| `max_sessions`         | integer | 服务端能同时进行的识别路数上限（所有终端合计）。模型没加载完 / 引擎不在线时为 `0`                                     |
+| `active_sessions`      | integer | 此刻正在进行的识别路数（所有终端合计）                                                              |
+| `free_sessions`        | integer | `max_sessions - active_sessions`（不小于 0）。为 `0` 时新的 `run-task` 多半会得到 `ServiceBusy` |
 
 `engine_online = false` 时，`local_realtime_ready` 与 `llm_configured` 恒为 `false`，`max_sessions` / `free_sessions` 为 `0`。
 
@@ -958,41 +958,41 @@ Content-Length: 0
 
 ### 7.3 HTTP 错误
 
-| 状态 | 正文 | 触发 | 处理 |
-| --- | --- | --- | --- |
+| 状态                 | 正文                       | 触发                                                                | 处理         |
+| ------------------ | ------------------------ | ----------------------------------------------------------------- | ---------- |
 | `401 Unauthorized` | `{"error":"InvalidKey"}` | 没带 key、key 无效 / 过期 / 已撤销、本机 key 从非回环地址来（**一律报 `InvalidKey`**，不细分） | 提示重新配对；不重试 |
-| 连接被直接断开 | — | IP 被锁定、连接数已满 | 不要循环重试 |
+| 连接被直接断开            | —                        | IP 被锁定、连接数已满                                                      | 不要循环重试     |
 
 ---
 
 ## 8. 错误码全表
 
-| 错误码 | 出现在 | 触发条件 | 连接 | 建议处理 | 重试 | 重新配对 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `InvalidKey` | 升级 401 正文；`run-task` 的 `task-failed`；HTTP 401 | 没带 key / key 不存在 / 格式不对 / 本机 key 从非回环来源连接；过期 key 被服务端清理后 | **断开** | 「需要重新配对」 | ❌ | ✅ |
-| `KeyExpired` | 升级 401；`task-failed` | 新 key 生成后 10 分钟内没完成首次识别 | **断开** | 「连接码已过期，请在服务端重新添加终端」 | ❌ | ✅ |
-| `KeyRevoked` | 升级 401；`task-failed` | key 已被撤销（进行中的识别会先收到此事件再断开） | **断开** | 「已被对方移除，需要重新配对」 | ❌ | ✅ |
-| `DeviceMismatch` | `task-failed` | key 已绑定其它 `device_id` | **断开** | 「需要重新配对」；检查 `device_id` 是否被意外重置 | ❌ | ✅ |
-| `InvalidPairCode` | `task-failed` | 首次绑定远程终端时未传 6 位数字 `pair_code`，或传入的配对码与服务端生成的不一致 | **断开** | 「配对码错误，请核对服务端显示的 6 位数字配对码」 | ❌ | ✅ |
-| `InvalidUserId` | `task-failed` | `user_id` 缺失，或不符合「字母开头、最长 12 位大小写字母+数字」规则 | **断开** | 程序/输入错误，检查 `user_id` 格式 | ❌ | ❌ |
-| `UserMismatch` | `task-failed` | 已绑定终端后续连接传入的 `user_id` 与首次绑定的不一致 | **断开** | 「当前终端已绑定其它用户，需要重新配对」 | ❌ | ✅ |
-| `MissingDeviceInfo` | `task-failed` | `device_id` 或 `device_name` 缺失 / 去空白后为空，或 `device_id` 超过 32 位 | **断开** | 程序错误，修代码 | ❌ | ❌ |
-| `ServicePaused` | 升级 503 正文；`task-failed` | 服务端暂停接入（进行中的识别不受影响） | 503 时无连接；`task-failed` 时保持 | 「对方已暂停，稍后再试」；可轮询 `/v1/status` 的 `paused` | ✅ 稍后 | ❌ |
-| `InvalidParameter` | `task-failed` | JSON 解析失败（`bad json`）；未知 `action`（`unknown action`）；缺 `task_id`（`missing task_id`）；已有进行中的识别又发 `run-task`（`a task is already running`）；`finish-task` 的 `task_id` 对不上或没有进行中的识别（`no such task`）；引擎拒绝本段参数 | 保持 | 程序错误，记日志 | ❌ | ❌ |
-| `UnsupportedFormat` | `task-failed` | `format` 不是 `pcm` 或 `sample_rate` 不是 16000 | 保持 | 程序错误：改为 PCM 16 kHz | ❌ | ❌ |
-| `ModelNotReady` | `task-failed`（在 `task-started` 之后） | 识别模型还没加载完，或引擎不在线 | 保持 | 「对方识别模型未就绪，稍后再试」；可轮询 `/v1/status` 直到 `local_realtime_ready = true` | ✅ 稍后 | ❌ |
-| `ServiceBusy` | `task-failed`（在 `task-started` 之后） | 服务端识别通道已满 | 保持 | 「对方正忙，稍后再试」；退避重试（如 1 s、2 s、4 s） | ✅ 退避 | ❌ |
-| `EngineRestarted` | `task-failed` | 进行中的识别遇到服务端引擎崩溃（约 5 秒后自动拉起并重新加载模型） | 保持 | 「识别中断，请重说」；之后的 `run-task` 可能先得到 `ModelNotReady` | ✅ 重说 | ❌ |
-| `InternalError` | `task-failed` | 其它服务端内部错误 | 保持 | 「识别失败，可重试」 | ✅ | ❌ |
+| 错误码                 | 出现在                                           | 触发条件                                                                                                                                                                                                  | 连接                         | 建议处理                                                               | 重试   | 重新配对 |
+| ------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------------ | ---- | ---- |
+| `InvalidKey`        | 升级 401 正文；`run-task` 的 `task-failed`；HTTP 401 | 没带 key / key 不存在 / 格式不对 / 本机 key 从非回环来源连接；过期 key 被服务端清理后                                                                                                                                              | **断开**                     | 「需要重新配对」                                                           | ❌    | ✅    |
+| `KeyExpired`        | 升级 401；`task-failed`                          | 新 key 生成后 10 分钟内没完成首次识别                                                                                                                                                                               | **断开**                     | 「连接码已过期，请在服务端重新添加终端」                                               | ❌    | ✅    |
+| `KeyRevoked`        | 升级 401；`task-failed`                          | key 已被撤销（进行中的识别会先收到此事件再断开）                                                                                                                                                                            | **断开**                     | 「已被对方移除，需要重新配对」                                                    | ❌    | ✅    |
+| `DeviceMismatch`    | `task-failed`                                 | key 已绑定其它 `device_id`                                                                                                                                                                                 | **断开**                     | 「需要重新配对」；检查 `device_id` 是否被意外重置                                    | ❌    | ✅    |
+| `InvalidPairCode`   | `task-failed`                                 | 首次绑定远程终端时未传 6 位数字 `pair_code`，或传入的配对码与服务端生成的不一致                                                                                                                                                       | **断开**                     | 「配对码错误，请核对服务端显示的 6 位数字配对码」                                         | ❌    | ✅    |
+| `InvalidUserId`     | `task-failed`                                 | `user_id` 缺失，或不符合「字母开头、最长 12 位大小写字母+数字」规则                                                                                                                                                             | **断开**                     | 程序/输入错误，检查 `user_id` 格式                                            | ❌    | ❌    |
+| `UserMismatch`      | `task-failed`                                 | 已绑定终端后续连接传入的 `user_id` 与首次绑定的不一致                                                                                                                                                                      | **断开**                     | 「当前终端已绑定其它用户，需要重新配对」                                               | ❌    | ✅    |
+| `MissingDeviceInfo` | `task-failed`                                 | `device_id` 或 `device_name` 缺失 / 去空白后为空，或 `device_id` 超过 32 位                                                                                                                                         | **断开**                     | 程序错误，修代码                                                           | ❌    | ❌    |
+| `ServicePaused`     | 升级 503 正文；`task-failed`                       | 服务端暂停接入（进行中的识别不受影响）                                                                                                                                                                                   | 503 时无连接；`task-failed` 时保持 | 「对方已暂停，稍后再试」；可轮询 `/v1/status` 的 `paused`                           | ✅ 稍后 | ❌    |
+| `InvalidParameter`  | `task-failed`                                 | JSON 解析失败（`bad json`）；未知 `action`（`unknown action`）；缺 `task_id`（`missing task_id`）；已有进行中的识别又发 `run-task`（`a task is already running`）；`finish-task` 的 `task_id` 对不上或没有进行中的识别（`no such task`）；引擎拒绝本段参数 | 保持                         | 程序错误，记日志                                                           | ❌    | ❌    |
+| `UnsupportedFormat` | `task-failed`                                 | `format` 不是 `pcm` 或 `sample_rate` 不是 16000                                                                                                                                                            | 保持                         | 程序错误：改为 PCM 16 kHz                                                 | ❌    | ❌    |
+| `ModelNotReady`     | `task-failed`（在 `task-started` 之后）            | 识别模型还没加载完，或引擎不在线                                                                                                                                                                                      | 保持                         | 「对方识别模型未就绪，稍后再试」；可轮询 `/v1/status` 直到 `local_realtime_ready = true` | ✅ 稍后 | ❌    |
+| `ServiceBusy`       | `task-failed`（在 `task-started` 之后）            | 服务端识别通道已满                                                                                                                                                                                             | 保持                         | 「对方正忙，稍后再试」；退避重试（如 1 s、2 s、4 s）                                    | ✅ 退避 | ❌    |
+| `EngineRestarted`   | `task-failed`                                 | 进行中的识别遇到服务端引擎崩溃（约 5 秒后自动拉起并重新加载模型）                                                                                                                                                                    | 保持                         | 「识别中断，请重说」；之后的 `run-task` 可能先得到 `ModelNotReady`                    | ✅ 重说 | ❌    |
+| `InternalError`     | `task-failed`                                 | 其它服务端内部错误                                                                                                                                                                                             | 保持                         | 「识别失败，可重试」                                                         | ✅    | ❌    |
 
 其它网络层现象：
 
-| 现象 | 可能原因 | 处理 |
-| --- | --- | --- |
-| TCP 连上即被断开 / TLS 握手失败 | IP 被锁定（§4.3）、连接数满（64）、客户端未启用 TLS 1.3 | 不要循环重连；检查 TLS 版本；等 10 分钟 |
-| 证书指纹不符 | 服务端重装 / 证书重新生成，或存在中间人 | 立即断开，提示「服务端证书变了，需要重新配对」 |
-| 连接在 60 秒左右无故断开 | 空闲超时 | 发 Ping 保活 |
-| 连接突然关闭且无 `task-failed` | 发了超过 1 MiB 的消息、服务端退出 | 检查帧长；重连 |
+| 现象                     | 可能原因                                 | 处理                       |
+| ---------------------- | ------------------------------------ | ------------------------ |
+| TCP 连上即被断开 / TLS 握手失败  | IP 被锁定（§4.3）、连接数满（64）、客户端未启用 TLS 1.3 | 不要循环重连；检查 TLS 版本；等 10 分钟 |
+| 证书指纹不符                 | 服务端重装 / 证书重新生成，或存在中间人                | 立即断开，提示「服务端证书变了，需要重新配对」  |
+| 连接在 60 秒左右无故断开         | 空闲超时                                 | 发 Ping 保活                |
+| 连接突然关闭且无 `task-failed` | 发了超过 1 MiB 的消息、服务端退出                 | 检查帧长；重连                  |
 
 ---
 
@@ -1903,11 +1903,11 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 
 ### 11.1 版本号
 
-| 版本 | 位置 | 当前值 | 含义 |
-| --- | --- | --- | --- |
-| 连接码版本 | 连接码 `v` | `1` | 连接码格式版本；终端不认识 ⇒ 拒绝并提示升级 |
-| 协议版本 | `/v1/status` → `protocol` | `1` | WebSocket / HTTP 协议的大版本；不兼容的改动才会升 |
-| 服务版本 | `/v1/status` → `version` | `0.1.0` | flashasr 程序版本（语义化版本号），用于判断某个增补功能是否可用 |
+| 版本    | 位置                        | 当前值     | 含义                                   |
+| ----- | ------------------------- | ------- | ------------------------------------ |
+| 连接码版本 | 连接码 `v`                   | `1`     | 连接码格式版本；终端不认识 ⇒ 拒绝并提示升级              |
+| 协议版本  | `/v1/status` → `protocol` | `1`     | WebSocket / HTTP 协议的大版本；不兼容的改动才会升    |
+| 服务版本  | `/v1/status` → `version`  | `0.1.0` | flashasr 程序版本（语义化版本号），用于判断某个增补功能是否可用 |
 
 ### 11.2 兼容约定
 

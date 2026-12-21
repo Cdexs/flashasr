@@ -10,6 +10,9 @@ pub mod remote;
 pub mod settings;
 pub mod tls_pin;
 
+pub use models::missing_models_for_mode;
+pub use settings::ServiceMode;
+
 use std::path::PathBuf;
 
 /// 数据目录 = 可执行文件所在目录（取不到 ⇒ 当前目录）。

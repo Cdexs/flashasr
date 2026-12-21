@@ -1,5 +1,7 @@
 // 与后端 src-tauri/src/server.rs 的返回结构一一对应。
 
+import { invoke } from '@tauri-apps/api/core';
+
 export interface TerminalRow {
   id: string;
   user_id: string;
@@ -21,6 +23,7 @@ export interface TerminalRow {
 
 export interface Overview {
   enabled: boolean;
+  mode: 'realtime' | 'flash';
   port: number;
   wan_host: string;
   wan_port: number;
@@ -68,6 +71,14 @@ export const errKey = (code: unknown) => {
     case 'not_running': return 'err_not_running' as const;
     case 'not_found': return 'err_not_found' as const;
     case 'config_missing': return 'err_config_missing' as const;
+    case 'must_stop_first': return 'err_must_stop_first' as const;
+    case 'invalid_mode': return 'err_invalid_mode' as const;
     default: return 'err_io' as const;
   }
+};
+
+/** 前端 API 封装方法。 */
+export const api = {
+  overview: () => invoke<Overview>('server_overview'),
+  setMode: (mode: 'realtime' | 'flash') => invoke<Overview>('server_set_mode', { mode }),
 };

@@ -31,6 +31,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             server::server_overview,
             server::server_set_enabled,
+            server::server_set_mode,
             server::server_save_wan,
             server::server_set_paused,
             server::server_add_terminal,

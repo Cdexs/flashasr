@@ -10,11 +10,39 @@ use std::path::PathBuf;
 /// 默认端口（TCP；`wss://` 与二期 LiveKit 信令共用入口）。
 pub const DEFAULT_PORT: u16 = 7860;
 
+/// 服务运行模式（`realtime` 实时流式 / `flash` 非实时流式）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceMode {
+    #[default]
+    Realtime,
+    Flash,
+}
+
+impl ServiceMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Realtime => "realtime",
+            Self::Flash => "flash",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "realtime" => Some(Self::Realtime),
+            "flash" => Some(Self::Flash),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ServiceSettings {
     /// 总开关。
     pub enabled: bool,
+    /// 服务模式（`realtime` / `flash`；仅在服务停止状态下允许修改）。
+    pub mode: ServiceMode,
     /// 本机监听端口（内网直接用；外网经路由器端口映射到它）。
     pub port: u16,
     /// 外网 IP 或域名（选填；空 = 只能内网接入）。
@@ -27,6 +55,7 @@ impl Default for ServiceSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: ServiceMode::Realtime,
             port: DEFAULT_PORT,
             wan_host: String::new(),
             wan_port: 0,

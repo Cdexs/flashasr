@@ -50,6 +50,7 @@ pub struct Online {
 #[serde(default)]
 pub struct Status {
     pub paused: bool,
+    pub mode: super::settings::ServiceMode,
     pub port: u16,
     pub fingerprint: String,
     /// 在线终端（同一终端多条连接只算一条，取最早登录）。

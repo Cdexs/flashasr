@@ -42,6 +42,7 @@ pub struct TerminalRow {
 #[derive(Serialize)]
 pub struct Overview {
     pub enabled: bool,
+    pub mode: String,
     pub port: u16,
     pub wan_host: String,
     pub wan_port: u16,
@@ -144,8 +145,12 @@ pub fn server_overview() -> Result<Overview, String> {
             .then(b.last_login_ts.cmp(&a.last_login_ts))
     });
     let s = st.as_ref();
+    let mode = s
+        .map(|s| s.mode.as_str().to_string())
+        .unwrap_or_else(|| settings.mode.as_str().to_string());
     Ok(Overview {
         enabled: settings.enabled,
+        mode,
         port: settings.port,
         wan_host: settings.wan_host.clone(),
         wan_port: settings.wan_port,
@@ -284,6 +289,29 @@ pub fn server_save_wan(wan_host: String, wan_port: u16) -> Result<(), String> {
     s.wan_host = wan_host.trim().to_string();
     s.wan_port = wan_port;
     s.save().map_err(|_| ERR_IO.to_string())
+}
+
+/// 切换服务模式（`realtime` 实时流式 / `flash` 非实时流式）。
+/// 严格拦截：必须在服务已停止状态下才允许切换；运行中返回 Err("must_stop_first")。
+#[tauri::command]
+pub fn server_set_mode(mode: String) -> Result<Overview, String> {
+    set_mode(&mode)
+}
+
+pub fn set_mode(mode: &str) -> Result<Overview, String> {
+    let target_mode = asr_shared::settings::ServiceMode::parse(mode)
+        .ok_or_else(|| "invalid_mode".to_string())?;
+
+    // 运行状态强制拦截：服务在运行、启动中或 enabled 处于开启状态时严禁切换
+    if status().is_some() || ServiceSettings::load().enabled {
+        return Err("must_stop_first".to_string());
+    }
+
+    let mut settings = ServiceSettings::load();
+    settings.mode = target_mode;
+    settings.save().map_err(|_| ERR_IO.to_string())?;
+
+    server_overview()
 }
 
 #[tauri::command]

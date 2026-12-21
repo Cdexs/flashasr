@@ -44,8 +44,27 @@ pub const MODEL_FILES: &[(&str, &[&str])] = &[
 
 /// 缺文件的模型文件夹名（按清单顺序；空 = 都在）。只看文件在不在、不读内容（界面每秒刷新也不费事）。
 pub fn missing_models(model_dir: &Path) -> Vec<String> {
+    missing_models_for_mode(model_dir, super::settings::ServiceMode::Realtime)
+}
+
+/// 按服务模式检查缺失模型：
+/// - `Realtime`：全量 8 项模型；
+/// - `Flash`：跳过 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`（SenseVoice 预览模型）
+///   与 `speaker-campplus-zh-en`（3D-Speaker 声纹模型，Flash 模式不启用声纹）。
+pub fn missing_models_for_mode(
+    model_dir: &Path,
+    mode: super::settings::ServiceMode,
+) -> Vec<String> {
     MODEL_FILES
         .iter()
+        .filter(|(dir, _)| {
+            if mode == super::settings::ServiceMode::Flash {
+                *dir != "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+                    && *dir != "speaker-campplus-zh-en"
+            } else {
+                true
+            }
+        })
         .filter(|(dir, files)| files.iter().any(|f| !model_dir.join(dir).join(f).is_file()))
         .map(|(dir, _)| dir.to_string())
         .collect()

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Strings, fill, formatFingerprint } from '../i18n';
-import { Overview, ServiceState, errKey, serviceState } from '../api';
+import { Overview, ServiceState, errKey, serviceState, api } from '../api';
 
 // FLASH-P2b-03：服务页 —— 服务状态（含引擎 / 模型 / 大模型）与接入地址两块卡片。
 // 版式沿用 voice-ime 设置界面「识别服务」页（section-title + card）。
@@ -68,6 +68,23 @@ const ServicePage: React.FC<Props> = ({ t, ov, loadFailed, refresh }) => {
   };
 
   const state = serviceState(ov);
+  const currentMode = ov?.mode ?? 'realtime';
+  const canSwitchMode = state === 'stopped' && !busy;
+
+  const handleSetMode = async (nextMode: 'realtime' | 'flash') => {
+    if (nextMode === currentMode || !canSwitchMode) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.setMode(nextMode);
+      await refresh();
+    } catch (e) {
+      setError(t[errKey(e)]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const stateLabel: Record<ServiceState, string> = {
     stopped: t.st_stopped,
     starting: t.st_starting,
@@ -111,6 +128,42 @@ const ServicePage: React.FC<Props> = ({ t, ov, loadFailed, refresh }) => {
             {t.svc_status_label}
             <strong style={{ color: stateColor[state] }}>{stateLabel[state]}</strong>
           </p>
+
+          {/* 服务模式选择 */}
+          <div className="form-row" style={{ marginTop: '12px', alignItems: 'flex-start' }} data-testid="svc-mode-row">
+            <label className="form-label" style={{ paddingTop: '6px' }}>{t.svc_mode_label}</label>
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <div style={{ display: 'flex', gap: '8px' }} data-testid="svc-mode-select">
+                <button
+                  type="button"
+                  className={`btn btn-sm ${currentMode === 'realtime' ? 'btn-primary btn-accent' : 'btn-secondary'}`}
+                  data-testid="svc-mode-realtime"
+                  disabled={!canSwitchMode}
+                  onClick={() => handleSetMode('realtime')}
+                >
+                  {t.svc_mode_realtime}
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${currentMode === 'flash' ? 'btn-primary btn-accent' : 'btn-secondary'}`}
+                  data-testid="svc-mode-flash"
+                  disabled={!canSwitchMode}
+                  onClick={() => handleSetMode('flash')}
+                >
+                  {t.svc_mode_flash}
+                </button>
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--system-text-secondary)', lineHeight: 1.5 }}>
+                {currentMode === 'realtime' ? t.svc_mode_realtime_desc : t.svc_mode_flash_desc}
+              </div>
+              {!canSwitchMode && state !== 'stopped' && (
+                <div style={{ fontSize: '12px', color: 'var(--status-warning)', lineHeight: 1.4 }} data-testid="svc-mode-locked-hint">
+                  {t.mode_locked_hint}
+                </div>
+              )}
+            </div>
+          </div>
+
           {stateHint[state] && !(modelsMissing && state === 'load_failed') && <p style={hintStyle}>{stateHint[state]}</p>}
           {modelsMissing && ov && (
             <div className="asr-model-alert" data-testid="models-missing">

@@ -1,4 +1,4 @@
-﻿# assemble-publish.ps1 —— FLASH-P2b-04：把发版产物归集到 Publish\，供 installer\flashasr.iss 打包。
+# assemble-publish.ps1 —— FLASH-P2b-04：把发版产物归集到 Publish\，供 installer\flashasr.iss 打包。
 #
 # 只复制，不编译、不打包（编译出包等 Gavin 指令）。先手动完成：
 #   1. cargo build --release --bins                                   → target\release\flashasr.exe / flashasr-engine.exe
@@ -54,6 +54,10 @@ if ($missing.Count -gt 0) {
 }
 
 if (-not (Test-Path $Publish)) { New-Item -ItemType Directory -Path $Publish | Out-Null }
+# 同步最新管理界面到 target\release\，避免从 target\release\ 直接启动的开发环境拿到旧版 flashasr-ui.exe
+$uiSrc = Join-Path $Root "src-tauri\target\release\flashasr-ui.exe"
+$uiTargetRel = Join-Path $Root "target\release\flashasr-ui.exe"
+try { Copy-Item $uiSrc $uiTargetRel -Force -ErrorAction Stop } catch { Write-Warning "未能覆盖 target\release\flashasr-ui.exe（可能正在运行）：$_" }
 foreach ($p in $programs) { Copy-Item (Join-Path $Root $p.From) (Join-Path $Publish $p.Name) -Force }
 foreach ($f in $runtime) { Copy-Item (Join-Path $RuntimeDir $f) $Publish -Force }
 foreach ($v in $cpuVariants) { Copy-Item $v.FullName $Publish -Force }

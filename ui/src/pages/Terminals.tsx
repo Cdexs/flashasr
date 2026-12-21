@@ -43,6 +43,7 @@ const TerminalsPage: React.FC<Props> = ({ t, ov, refresh }) => {
   const [sessions, setSessions] = useState<SessionRow[]>([]);
 
   const running = ov?.running === true;
+  const isFlash = ov?.mode === 'flash';
   const canAdd = running && serviceState(ov) !== 'paused';
   const dash = t.dash;
   const nameOf = (row: TerminalRow) => row.device_name || (row.local ? t.local_name : dash);
@@ -155,7 +156,7 @@ const TerminalsPage: React.FC<Props> = ({ t, ov, refresh }) => {
                 </span>
                 {!row.local && <span style={{ fontSize: '13px', color: 'var(--system-text-secondary)' }}>{netLabel(row.net)}</span>}
                 <span style={{ flex: 1 }} />
-                {row.has_voiceprint && (
+                {!isFlash && row.has_voiceprint && (
                   <button className="btn btn-link" disabled={busy} onClick={(e) => { e.stopPropagation(); setConfirm({ kind: 'reset_vp', row }); }}>
                     {t.reset_vp}
                   </button>
@@ -175,7 +176,7 @@ const TerminalsPage: React.FC<Props> = ({ t, ov, refresh }) => {
                 ) : (
                   <>
                     {t.user_id_label}{t.colon}{row.user_id || dash}
-                    {t.sep}{t.voiceprint}{row.has_voiceprint ? t.vp_yes : t.vp_no}
+                    {!isFlash && <>{t.sep}{t.voiceprint}{row.has_voiceprint ? t.vp_yes : t.vp_no}</>}
                     {t.sep}{t.last_login}{fmtTs(row.last_login_ts, dash)}
                     {t.sep}{t.last_logout}{fmtTs(row.last_logout_ts, dash)}
                     {t.sep}{t.week}{t.duration}{formatMinutes(row.week_speech_ms)}{t.minutes}
