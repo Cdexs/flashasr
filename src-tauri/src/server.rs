@@ -145,9 +145,8 @@ pub fn server_overview() -> Result<Overview, String> {
             .then(b.last_login_ts.cmp(&a.last_login_ts))
     });
     let s = st.as_ref();
-    let mode = s
-        .map(|s| s.mode.as_str().to_string())
-        .unwrap_or_else(|| settings.mode.as_str().to_string());
+    let active_mode = s.map(|s| s.mode).unwrap_or(settings.mode);
+    let mode = active_mode.as_str().to_string();
     Ok(Overview {
         enabled: settings.enabled,
         mode,
@@ -161,7 +160,10 @@ pub fn server_overview() -> Result<Overview, String> {
         llm_configured: s.is_some_and(|s| s.llm_configured),
         load_error: s.map(|s| s.load_error.clone()).unwrap_or_default(),
         model_dir: asr_shared::data_dir().join("models").display().to_string(),
-        missing_models: asr_shared::models::missing_models(&asr_shared::data_dir().join("models")),
+        missing_models: asr_shared::models::missing_models_for_mode(
+            &asr_shared::data_dir().join("models"),
+            active_mode,
+        ),
         models_download_url: asr_shared::models::MODELS_DOWNLOAD_URL.to_string(),
         app_dir: asr_shared::data_dir().display().to_string(),
         lan: settings.lan_endpoint().unwrap_or_default(),
