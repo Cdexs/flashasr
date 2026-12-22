@@ -1,0 +1,282 @@
+name: Build Windows x64 Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_installer:
+        description: "编译 Inno Setup 6 安装包（flashasr-Setup-<version>.exe，不含模型）"
+        type: boolean
+        default: true
+      build_portable:
+        description: "生成免安装便携 zip 包（基于 Publish 目录，不含模型）"
+        type: boolean
+        default: true
+      run_tests:
+        description: "构建前运行基础测试（ui/ vitest 与 tools/asr-client 单测）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-x64:
+    name: Build & Package (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate options and resolve version metadata
+        id: meta
+        run: |
+          if ('${{ inputs.build_installer }}' -ne 'true' -and '${{ inputs.build_portable }}' -ne 'true') {
+            throw "build_installer and build_portable cannot both be false."
+          }
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $version = $Matches[1]
+          } else {
+            throw "Failed to parse package version from Cargo.toml"
+          }
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Target version: $version ($shortSha)"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            src-tauri -> src-tauri/target
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Ensure LLVM/libclang is available (for bindgen)
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install llvm failed ($LASTEXITCODE)" }
+          }
+          if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+            throw "libclang.dll not found at $llvmBin"
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache prebuilt Windows runtime archives (no models)
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/sherpa-onnx
+            vendor/llama-runtime
+          key: win-runtime-${{ runner.os }}-${{ hashFiles('scripts/fetch-sherpa-onnx.ps1', 'scripts/fetch-llama-runtime.ps1', '.cargo/config.toml') }}
+
+      - name: Fetch sherpa-onnx and llama.cpp runtimes (-SkipModel)
+        run: |
+          New-Item -ItemType Directory -Force -Path vendor\runtime | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-sherpa-onnx.ps1
+          if ($LASTEXITCODE -ne 0) { throw "fetch-sherpa-onnx.ps1 failed ($LASTEXITCODE)" }
+          # 必须在 vendor\runtime 目录已存在后调用，否则脚本会跳过复制
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-llama-runtime.ps1 -Targets vendor\runtime -SkipModel
+          if ($LASTEXITCODE -ne 0) { throw "fetch-llama-runtime.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Install and build frontend UI (ui/)
+        working-directory: ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Run basic tests (optional)
+        if: inputs.run_tests
+        run: |
+          Push-Location ui
+          try {
+            npm test
+          } finally {
+            Pop-Location
+          }
+          python -m unittest discover -s tools/asr-client -v
+
+      - name: Build flashasr and flashasr-engine (release)
+        run: |
+          cargo build --release --bins
+
+      - name: Build flashasr-ui (Tauri release, custom-protocol)
+        working-directory: src-tauri
+        run: |
+          cargo build --release --features custom-protocol
+
+      - name: Stage runtime DLLs into vendor/runtime
+        run: |
+          $runtimeDir = Join-Path $PWD "vendor\runtime"
+          New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
+
+          # 1) sherpa-onnx / onnxruntime DLLs（匹配 .cargo/config.toml 中的目录）
+          $cargoCfg = Get-Content -Raw .cargo\config.toml
+          if ($cargoCfg -match 'value\s*=\s*"([^"]+sherpa-onnx[^"]+)"') {
+            $sherpaLibDir = Join-Path $PWD ($Matches[1] -replace '/', '\')
+          } else {
+            throw "Could not parse SHERPA_ONNX_LIB_DIR from .cargo/config.toml"
+          }
+          $sherpaDlls = @(
+            "sherpa-onnx-c-api.dll",
+            "sherpa-onnx-cxx-api.dll",
+            "onnxruntime.dll",
+            "onnxruntime_providers_shared.dll"
+          )
+          foreach ($dll in $sherpaDlls) {
+            $src = Join-Path $sherpaLibDir $dll
+            if (-not (Test-Path $src)) {
+              $found = Get-ChildItem -Path (Join-Path $PWD "vendor\sherpa-onnx") -Filter $dll -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if (-not $found) { throw "Missing sherpa-onnx DLL: $dll" }
+              $src = $found.FullName
+            }
+            Copy-Item -Force $src $runtimeDir
+            Write-Host "sherpa-onnx: $src -> $runtimeDir"
+          }
+
+          # 2) ctranslate2.dll（递归搜索以兼容不同 Cargo 版本的 build 目录层级）
+          $ct2 = Get-ChildItem -Path (Join-Path $PWD "target\release") -Filter "ctranslate2.dll" -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $ct2) { throw "Missing ctranslate2.dll under target\release" }
+          Copy-Item -Force $ct2.FullName $runtimeDir
+          Write-Host "ctranslate2: $($ct2.FullName) -> $runtimeDir"
+
+          # 3) Visual C++ Redistributable x64 CRT / OpenMP DLLs
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $redistRoots = @()
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $vcRedist = Join-Path $vsPath "VC\Redist\MSVC"
+              if (Test-Path $vcRedist) {
+                $redistRoots += Get-ChildItem -Path $vcRedist -Directory | Sort-Object Name -Descending | ForEach-Object {
+                  Join-Path $_.FullName "x64"
+                }
+              }
+            }
+          }
+          $vcDlls = @("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll")
+          foreach ($dll in $vcDlls) {
+            $found = $null
+            foreach ($root in $redistRoots) {
+              if (-not (Test-Path $root)) { continue }
+              $hit = Get-ChildItem -Path $root -Filter $dll -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'Microsoft\.VC14\d+\.(CRT|OpenMP)' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+              if ($hit) { $found = $hit.FullName; break }
+            }
+            if (-not $found) {
+              $sys32 = Join-Path $env:WINDIR "System32\$dll"
+              if (Test-Path $sys32) { $found = $sys32 }
+            }
+            if (-not $found) { throw "Missing VC Redist DLL: $dll" }
+            Copy-Item -Force $found $runtimeDir
+            Write-Host "vc-redist: $found -> $runtimeDir"
+          }
+
+      - name: Assemble Publish directory
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\assemble-publish.ps1
+          if ($LASTEXITCODE -ne 0) { throw "assemble-publish.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Ensure no model files are present in Publish
+        run: |
+          if (Test-Path "Publish\models") {
+            throw "Unexpected Publish\models directory found!"
+          }
+          $bad = Get-ChildItem -Path "Publish" -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in ".gguf", ".onnx" -or $_.Name -eq "model.bin" }
+          if ($bad) {
+            throw "Unexpected model file(s) found in Publish: $($bad.FullName -join ', ')"
+          }
+          Write-Host "Verified Publish/ contains no model files."
+
+      - name: Build Inno Setup 6 installer
+        if: inputs.build_installer
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+            }
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc "installer\flashasr.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed ($LASTEXITCODE)" }
+
+      - name: Build portable zip archive from Publish
+        if: inputs.build_portable
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipName = "flashasr-win-x64-portable-${{ steps.meta.outputs.version }}.zip"
+          $zipPath = Join-Path $PWD "dist\$zipName"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            & 7z a -tzip -mx=5 $zipPath ".\Publish\*"
+            if ($LASTEXITCODE -ne 0) { throw "7z failed ($LASTEXITCODE)" }
+          } else {
+            Compress-Archive -Path "Publish\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          }
+          Write-Host "Created portable archive: $zipPath"
+
+      - name: Generate SHA-256 checksums and verify dist contents
+        run: |
+          $files = Get-ChildItem -Path "dist" -File | Where-Object { $_.Extension -in ".exe", ".zip" } | Sort-Object Name
+          if (-not $files) { throw "No installer/portable outputs found in dist\" }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLower()
+            "$hash  $($f.Name)"
+            Write-Host ("{0}  {1} ({2:N2} MB)" -f $hash, $f.Name, ($f.Length / 1MB))
+          }
+          $lines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          $bad = Get-ChildItem -Path "dist" -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in ".gguf", ".onnx" -or $_.Name -eq "model.bin" }
+          if ($bad) {
+            throw "Unexpected model file(s) found in dist: $($bad.FullName -join ', ')"
+          }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashasr-win-x64-v${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}
+          path: |
+            dist/flashasr-Setup-*.exe
+            dist/flashasr-win-x64-portable-*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
