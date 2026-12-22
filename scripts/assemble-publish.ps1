@@ -1,4 +1,4 @@
-# assemble-publish.ps1 —— FLASH-P2b-04：把发版产物归集到 Publish\，供 installer\flashasr.iss 打包。
+﻿# assemble-publish.ps1 —— FLASH-P2b-04：把发版产物归集到 Publish\，供 installer\flashasr.iss 打包。
 #
 # 只复制，不编译、不打包（编译出包等 Gavin 指令）。先手动完成：
 #   1. cargo build --release --bins                                   → target\release\flashasr.exe / flashasr-engine.exe

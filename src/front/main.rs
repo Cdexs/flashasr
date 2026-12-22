@@ -318,7 +318,7 @@ fn run(settings: ServiceSettings, retry_bind: bool) -> std::io::Result<()> {
     // 先绑定端口，确认端口可用后再拉起引擎（避免端口冲突时白白拉起引擎又瞬间断开杀死它）。
     let listeners = rt.block_on(bind_listeners(settings.port, retry_bind))?;
     let link = core_link::CoreLink::start()?;
-    let shared = Arc::new(ws::Shared::new(link, settings.port, fp));
+    let shared = Arc::new(ws::Shared::new(link, settings.port, settings.mode, fp));
     shared.prune();
     // FLASH-P2-06：本机输入法自动发现用的配对文件。
     local_pair::ensure(&shared, settings.port);

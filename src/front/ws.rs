@@ -29,7 +29,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::asr_shared::control::{Added, Online, Status, TerminalRow};
 use crate::asr_shared::now_ts;
 use crate::asr_shared::pairing::{pair_uri, AuthError, TerminalStore};
-use crate::asr_shared::settings::ServiceSettings;
+use crate::asr_shared::settings::{ServiceMode, ServiceSettings};
 use crate::core_link::CoreLink;
 use crate::frame::{EndPayload, Frame, Kind, OpenParams, ResultPayload, MAX_FRAME};
 use crate::status;
@@ -43,8 +43,9 @@ const FAILS_CAP: usize = 4096;
 
 pub struct Shared {
     pub core: CoreLink,
-    /// 监听端口与证书指纹（控制通道「状态」/「添加终端」用）。
+    /// 监听端口、服务模式与证书指纹（控制通道「状态」/「添加终端」用）。
     pub port: u16,
+    pub mode: ServiceMode,
     pub fingerprint: String,
     /// 暂停（设计 §16.2：只在内存里，重启恢复运行）：进行中的识别做完；新的 `run-task` 回
     /// `ServicePaused`；新连接握手回 503。
@@ -107,10 +108,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub fn new(core: CoreLink, port: u16, fingerprint: String) -> Self {
+    pub fn new(core: CoreLink, port: u16, mode: ServiceMode, fingerprint: String) -> Self {
         Self {
             core,
             port,
+            mode,
             fingerprint,
             paused: AtomicBool::new(false),
             lockout: Lockout::default(),
@@ -150,6 +152,7 @@ impl Shared {
         let st = self.core.engine_status();
         Status {
             paused: self.paused(),
+            mode: self.mode,
             port: self.port,
             fingerprint: self.fingerprint.clone(),
             online,
