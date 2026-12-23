@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getTranslations } from "./i18n";
-import { Overview } from "./api";
+import { Overview, ServiceState, serviceState } from "./api";
+import { BrandMark } from "./components/BrandMark";
 import "./styles.css";
 import ServicePage from "./pages/Service";
 import TerminalsPage from "./pages/Terminals";
@@ -16,6 +17,11 @@ function App() {
   const [activeTab, setActiveTab] = useState("service");
   const [ov, setOv] = useState<Overview | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    const lang = typeof navigator !== "undefined" ? navigator.language : "zh";
+    document.documentElement.lang = lang || "zh";
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -33,13 +39,37 @@ function App() {
     return () => clearInterval(timer);
   }, [refresh]);
 
+  const state: ServiceState = serviceState(ov);
+  const stateLabel: Record<ServiceState, string> = {
+    stopped: t.st_stopped,
+    starting: t.st_starting,
+    engine_starting: t.st_engine_starting,
+    load_failed: t.st_load_failed,
+    loading: t.st_loading,
+    paused: t.st_paused,
+    running: t.st_running,
+  };
+  const dotClass: Record<ServiceState, string> = {
+    stopped: "stopped",
+    starting: "warning",
+    engine_starting: "warning",
+    load_failed: "error",
+    loading: "warning",
+    paused: "warning",
+    running: "running",
+  };
+
   const renderTab = () => {
     const props = { t, ov, loadFailed, refresh };
     switch (activeTab) {
-      case "terminals": return <TerminalsPage {...props} />;
-      case "llm": return <LlmPage t={t} />;
-      case "about": return <AboutPage t={t} />;
-      default: return <ServicePage {...props} />;
+      case "terminals":
+        return <TerminalsPage {...props} />;
+      case "llm":
+        return <LlmPage t={t} />;
+      case "about":
+        return <AboutPage t={t} />;
+      default:
+        return <ServicePage {...props} />;
     }
   };
 
@@ -50,58 +80,78 @@ function App() {
     { id: "about", label: t.nav_about },
   ];
 
-  const navIcons: { [key: string]: JSX.Element } = {
+  const navIcons: Record<string, JSX.Element> = {
     service: (
-      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-        <rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/>
+      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="6.5" rx="2" />
+        <rect x="3" y="13.5" width="18" height="6.5" rx="2" />
+        <path d="M7 7.25h.01M7 16.75h.01M11 7.25h6M11 16.75h6" />
       </svg>
     ),
     terminals: (
-      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-        <rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/>
+      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="6" y="2.5" width="12" height="19" rx="2.5" />
+        <path d="M12 18h.01" />
       </svg>
     ),
     llm: (
-      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-        <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/>
+      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+        <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />
       </svg>
     ),
     about: (
-      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-        <circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+      <svg className="sidebar-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" />
+        <path d="M12 16v-4M12 8.25h.01" />
       </svg>
     ),
   };
 
   return (
-    <div className="app-container">
-      <div className="sidebar">
-        <div className="sidebar-title">
-          <div className="sidebar-title-content">
-            {/* 声波 → 文字：语音识别服务（Gavin 10-30「图标不要再用麦克风了」），与程序图标同一图形。 */}
-            <svg className="sidebar-logo-icon" viewBox="0 0 24 24" fill="none" stroke="var(--brand-primary)" strokeWidth="2" strokeLinecap="round">
-              <path d="M3 10v4M6 6.5v11M9 8.5v7M12 10.5v3"/>
-              <path d="M15 8.5h6M15 12h6M15 15.5h4"/>
-            </svg>
-            <span className="sidebar-title-text">{t.app_title}</span>
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand-lockup">
+          <BrandMark size="sm" />
+          <div className="brand-meta">
+            <span className="brand-name">{t.app_title}</span>
+            <span className="brand-sub">{t.brand_tagline_short}</span>
           </div>
         </div>
-        <ul className="sidebar-nav">
-          {navItems.map((item) => (
-            <li
-              key={item.id}
-              className={`sidebar-nav-item ${activeTab === item.id ? "active" : ""}`}
-              onClick={() => setActiveTab(item.id)}
-            >
-              {navIcons[item.id]}
-              <span>{item.label}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-      <div className="main-content">
-        <div className="main-content-inner">{renderTab()}</div>
-      </div>
+        <nav aria-label={t.app_title}>
+          <ul className="sidebar-nav">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-btn ${active ? "active" : ""}`}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => setActiveTab(item.id)}
+                  >
+                    {navIcons[item.id]}
+                    <span>{item.label}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </nav>
+        <button
+          type="button"
+          className="sidebar-status-btn"
+          onClick={() => setActiveTab("service")}
+          title={stateLabel[state]}
+        >
+          <span className={`status-dot ${dotClass[state]}`} aria-hidden="true" />
+          <span className="sidebar-status-text">
+            <span className="sidebar-status-label">{stateLabel[state]}</span>
+            {ov && <span className="sidebar-status-meta">:{ov.port}</span>}
+          </span>
+        </button>
+      </aside>
+      <main className="main-content">{renderTab()}</main>
     </div>
   );
 }

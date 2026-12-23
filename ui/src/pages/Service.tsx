@@ -4,7 +4,6 @@ import { Strings, fill, formatFingerprint } from '../i18n';
 import { Overview, ServiceState, errKey, serviceState, api } from '../api';
 
 // FLASH-P2b-03：服务页 —— 服务状态（含引擎 / 模型 / 大模型）与接入地址两块卡片。
-// 版式沿用 voice-ime 设置界面「识别服务」页（section-title + card）。
 
 interface Props {
   t: Strings;
@@ -12,6 +11,8 @@ interface Props {
   loadFailed: boolean;
   refresh: () => Promise<void>;
 }
+
+type CopyTarget = 'url' | 'dir' | 'lan' | 'fp';
 
 const ServicePage: React.FC<Props> = ({ t, ov, loadFailed, refresh }) => {
   const [busy, setBusy] = useState(false);
@@ -21,11 +22,10 @@ const ServicePage: React.FC<Props> = ({ t, ov, loadFailed, refresh }) => {
   const [wanDirty, setWanDirty] = useState(false);
   const [wanSaved, setWanSaved] = useState(false);
   const [showDetail, setShowDetail] = useState(false);
-  // MODELS-PACK：刚复制的是哪一项（下载地址 / 解压目录），按钮短暂显示「已复制」。
-  const [copied, setCopied] = useState<'url' | 'dir' | null>(null);
+  const [copied, setCopied] = useState<CopyTarget | null>(null);
   const [showMissing, setShowMissing] = useState(false);
 
-  const copy = async (text: string, which: 'url' | 'dir') => {
+  const copy = async (text: string, which: CopyTarget) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(which);
@@ -94,213 +94,348 @@ const ServicePage: React.FC<Props> = ({ t, ov, loadFailed, refresh }) => {
     paused: t.st_paused,
     running: t.st_running,
   };
-  const stateColor: Record<ServiceState, string> = {
-    stopped: 'var(--system-text-secondary)',
-    starting: 'var(--status-warning)',
-    engine_starting: 'var(--status-warning)',
-    load_failed: 'var(--status-error)',
-    loading: 'var(--status-warning)',
-    paused: 'var(--status-warning)',
-    running: 'var(--status-success)',
+  const pillClass: Record<ServiceState, string> = {
+    stopped: 'pill-neutral',
+    starting: 'pill-warning',
+    engine_starting: 'pill-warning',
+    load_failed: 'pill-error',
+    loading: 'pill-warning',
+    paused: 'pill-warning',
+    running: 'pill-success',
+  };
+  const dotClass: Record<ServiceState, string> = {
+    stopped: 'stopped',
+    starting: 'warning',
+    engine_starting: 'warning',
+    load_failed: 'error',
+    loading: 'warning',
+    paused: 'warning',
+    running: 'running',
   };
   const stateHint: Partial<Record<ServiceState, string>> = {
     starting: t.hint_starting,
     loading: t.hint_loading,
     load_failed: t.hint_load_failed,
   };
-  const hintStyle: React.CSSProperties = { fontSize: '13px', color: 'var(--system-text-tertiary)', margin: '12px 0 0', lineHeight: 1.6 };
-  const lineStyle: React.CSSProperties = { fontSize: '15px', lineHeight: 1.8, margin: '0 0 8px' };
   const live = state !== 'stopped' && state !== 'starting';
-  // MODELS-PACK：模型没放好 ⇒ 显示下载与放置步骤（不论服务开没开），通用的「模型加载失败」提示让位。
   const missing = ov?.missing_models ?? [];
   const modelsMissing = missing.length > 0;
+  const formattedFp = ov?.fingerprint ? formatFingerprint(ov.fingerprint) : '';
 
   return (
-    <div className="settings-page">
-      <h2 className="page-title">{t.svc_title}</h2>
+    <div className="page-container">
+      <header className="page-header">
+        <div className="page-title-group">
+          <h1 className="page-title">{t.svc_title}</h1>
+        </div>
+        {ov && <span className="pill pill-brand mono">:{ov.port}</span>}
+      </header>
 
-      {/* ① 服务状态 */}
-      <section className="settings-section">
-        <h3 className="section-title">{t.svc_status_section}</h3>
-        <div className="card" data-testid="svc-status-card">
-          {loadFailed && <p style={{ ...lineStyle, color: 'var(--status-error)' }}>{t.err_load_failed}</p>}
-          <p style={lineStyle} data-testid="svc-state">
-            {t.svc_status_label}
-            <strong style={{ color: stateColor[state] }}>{stateLabel[state]}</strong>
-          </p>
-
-          {/* 服务模式选择 */}
-          <div className="form-row" style={{ marginTop: '12px', alignItems: 'flex-start' }} data-testid="svc-mode-row">
-            <label className="form-label" style={{ paddingTop: '6px' }}>{t.svc_mode_label}</label>
-            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <div style={{ display: 'flex', gap: '8px' }} data-testid="svc-mode-select">
+      {/* ① 服务状态与控制 */}
+      <section className="card" data-testid="svc-status-card" aria-label={t.svc_status_section}>
+        <div className="card-section">
+          {loadFailed && (
+            <div className="status-banner error" role="alert" style={{ marginBlockEnd: '0.75rem' }}>
+              {t.err_load_failed}
+            </div>
+          )}
+          <div className="hero-bar">
+            <div className="hero-status-group">
+              <span className={`status-dot ${dotClass[state]}`} aria-hidden="true" />
+              <span className="hero-state-title" data-testid="svc-state">
+                {stateLabel[state]}
+              </span>
+              <span className={`pill ${pillClass[state]}`}>
+                {currentMode === 'realtime' ? t.svc_mode_realtime : t.svc_mode_flash}
+              </span>
+            </div>
+            <div className="hero-actions">
+              {state === 'stopped' ? (
                 <button
                   type="button"
-                  className={`btn btn-sm ${currentMode === 'realtime' ? 'btn-primary btn-accent' : 'btn-secondary'}`}
-                  data-testid="svc-mode-realtime"
-                  disabled={!canSwitchMode}
-                  onClick={() => handleSetMode('realtime')}
+                  className="btn btn-primary"
+                  data-testid="svc-start"
+                  disabled={busy}
+                  onClick={() => run('server_set_enabled', { enabled: true })}
                 >
-                  {t.svc_mode_realtime}
+                  {t.start}
                 </button>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${currentMode === 'flash' ? 'btn-primary btn-accent' : 'btn-secondary'}`}
-                  data-testid="svc-mode-flash"
-                  disabled={!canSwitchMode}
-                  onClick={() => handleSetMode('flash')}
-                >
-                  {t.svc_mode_flash}
-                </button>
-              </div>
-              <div style={{ fontSize: '12px', color: 'var(--system-text-secondary)', lineHeight: 1.5 }}>
-                {currentMode === 'realtime' ? t.svc_mode_realtime_desc : t.svc_mode_flash_desc}
-              </div>
-              {!canSwitchMode && state !== 'stopped' && (
-                <div style={{ fontSize: '12px', color: 'var(--status-warning)', lineHeight: 1.4 }} data-testid="svc-mode-locked-hint">
-                  {t.mode_locked_hint}
-                </div>
+              ) : (
+                <>
+                  {state === 'paused' ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busy}
+                      onClick={() => run('server_set_paused', { paused: false })}
+                    >
+                      {t.resume}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      data-testid="svc-pause"
+                      disabled={busy || !live}
+                      onClick={() => run('server_set_paused', { paused: true })}
+                    >
+                      {t.pause}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-danger-soft"
+                    data-testid="svc-stop"
+                    disabled={busy}
+                    onClick={() => run('server_set_enabled', { enabled: false })}
+                  >
+                    {t.stop}
+                  </button>
+                </>
               )}
             </div>
           </div>
 
-          {stateHint[state] && !(modelsMissing && state === 'load_failed') && <p style={hintStyle}>{stateHint[state]}</p>}
-          {modelsMissing && ov && (
-            <div className="asr-model-alert" data-testid="models-missing">
-              <div className="asr-model-alert-title">{t.models_missing_title}</div>
-              <ol className="models-steps">
-                <li>{t.models_step_download}</li>
-                <li>{t.models_step_extract}</li>
-                <li>{t.models_step_restart}</li>
-              </ol>
-              <div className="asr-model-field">
-                <span className="asr-model-label">{t.models_download_label}</span>
-                <div className="asr-model-path-row asr-model-stack">
-                  <a
-                    className="asr-model-path asr-model-path-full asr-model-link"
-                    href={ov.models_download_url}
-                    title={ov.models_download_url}
-                    data-testid="models-url"
-                    onClick={(e) => { e.preventDefault(); openDownload(); }}
+          {stateHint[state] && !(modelsMissing && state === 'load_failed') && (
+            <p className="hint-text" style={{ marginBlockStart: '0.625rem' }}>{stateHint[state]}</p>
+          )}
+          {live && state === 'paused' && (
+            <p className="hint-text hint-warning" style={{ marginBlockStart: '0.625rem' }}>{t.pause_hint}</p>
+          )}
+          {error && (
+            <p className="hint-text hint-error" role="alert" style={{ marginBlockStart: '0.5rem' }}>{error}</p>
+          )}
+        </div>
+
+        {/* 模式切换与大模型状态 */}
+        <div className="card-section" data-testid="svc-mode-row">
+          <div className="hero-meta-grid">
+            <div className="meta-block">
+              <span className="meta-label">{t.svc_mode_label}</span>
+              <div className="inline-row">
+                <div className="segmented" role="group" aria-label={t.svc_mode_label} data-testid="svc-mode-select">
+                  <button
+                    type="button"
+                    className={`segmented-btn ${currentMode === 'realtime' ? 'active' : ''}`}
+                    data-testid="svc-mode-realtime"
+                    aria-pressed={currentMode === 'realtime'}
+                    disabled={!canSwitchMode}
+                    onClick={() => handleSetMode('realtime')}
                   >
-                    {ov.models_download_url}
-                  </a>
-                  <div className="asr-model-actions">
-                    <button className="btn btn-primary btn-accent btn-sm" onClick={openDownload}>{t.models_open_page}</button>
-                    <button className="btn btn-secondary btn-sm" onClick={() => copy(ov.models_download_url, 'url')}>
+                    {t.svc_mode_realtime}
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${currentMode === 'flash' ? 'active' : ''}`}
+                    data-testid="svc-mode-flash"
+                    aria-pressed={currentMode === 'flash'}
+                    disabled={!canSwitchMode}
+                    onClick={() => handleSetMode('flash')}
+                  >
+                    {t.svc_mode_flash}
+                  </button>
+                </div>
+                {!canSwitchMode && state !== 'stopped' && (
+                  <span className="pill pill-warning" data-testid="svc-mode-locked-hint">
+                    {t.mode_locked_hint}
+                  </span>
+                )}
+              </div>
+              <span className="hint-text">
+                {currentMode === 'realtime' ? t.svc_mode_realtime_desc : t.svc_mode_flash_desc}
+              </span>
+            </div>
+
+            {live && (
+              <div className="meta-block" data-testid="svc-llm">
+                <span className="meta-label">{t.llm_status_label}</span>
+                <span className={`pill ${ov?.llm_configured ? 'pill-success' : 'pill-neutral'}`}>
+                  <span className={`status-dot ${ov?.llm_configured ? 'running' : 'stopped'}`} aria-hidden="true" />
+                  {ov?.llm_configured ? t.llm_status_ready : t.llm_status_missing}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 模型缺失提示（仅缺少时出现） */}
+        {modelsMissing && ov && (
+          <div className="card-section">
+            <div className="callout callout-warning" data-testid="models-missing">
+              <div className="callout-title">
+                <span aria-hidden="true">⚠</span>
+                <span>{t.models_missing_title}</span>
+              </div>
+              <ol className="steps-list">
+                <li className="step-item">
+                  <span className="step-num" aria-hidden="true">1</span>
+                  <span>{t.models_step_download}</span>
+                </li>
+                <li className="step-item">
+                  <span className="step-num" aria-hidden="true">2</span>
+                  <span>{t.models_step_extract}</span>
+                </li>
+                <li className="step-item">
+                  <span className="step-num" aria-hidden="true">3</span>
+                  <span>{t.models_step_restart}</span>
+                </li>
+              </ol>
+              <div className="callout-rows">
+                <div className="callout-row">
+                  <span className="callout-row-label">{t.models_download_label}</span>
+                  <div className="inline-row inline-nowrap">
+                    <a
+                      className="code-chip code-chip-link"
+                      href={ov.models_download_url}
+                      title={ov.models_download_url}
+                      data-testid="models-url"
+                      onClick={(e) => { e.preventDefault(); openDownload(); }}
+                    >
+                      {ov.models_download_url}
+                    </a>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={openDownload}>
+                      {t.models_open_page}
+                    </button>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => copy(ov.models_download_url, 'url')}>
                       {copied === 'url' ? t.copied : t.copy}
                     </button>
                   </div>
                 </div>
-              </div>
-              <div className="asr-model-field">
-                <span className="asr-model-label">{t.models_extract_label}</span>
-                <div className="asr-model-path-row asr-model-stack">
-                  <span className="asr-model-path asr-model-path-full" title={ov.app_dir} data-testid="models-extract-dir">{ov.app_dir}</span>
-                  <div className="asr-model-actions">
-                    <button className="btn btn-secondary btn-sm" onClick={() => invoke('open_folder', { kind: 'app' }).catch(() => {})}>{t.open_folder}</button>
-                    <button className="btn btn-secondary btn-sm" onClick={() => copy(ov.app_dir, 'dir')}>
+                <div className="callout-row">
+                  <span className="callout-row-label">{t.models_extract_label}</span>
+                  <div className="inline-row inline-nowrap">
+                    <span className="code-chip" title={ov.app_dir} data-testid="models-extract-dir">
+                      {ov.app_dir}
+                    </span>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => invoke('open_folder', { kind: 'app' }).catch(() => {})}>
+                      {t.open_folder}
+                    </button>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => copy(ov.app_dir, 'dir')}>
                       {copied === 'dir' ? t.copied : t.copy}
                     </button>
                   </div>
                 </div>
               </div>
-              <button className="btn btn-link models-missing-toggle" onClick={() => setShowMissing(!showMissing)}>{t.models_missing_detail}</button>
-              {showMissing && (
-                <p className="models-missing-list">{fill(t.models_missing_list, { list: missing.join('、') })}</p>
-              )}
-            </div>
-          )}
-          {state === 'load_failed' && ov?.load_error && (
-            <div style={{ marginTop: '8px' }}>
-              <button className="btn btn-link" onClick={() => setShowDetail(!showDetail)}>{t.load_error_detail}</button>
-              {showDetail && (
-                <pre style={{ fontSize: '12px', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: 'var(--system-text-secondary)', margin: '6px 0 0' }}>
-                  {ov.load_error}
-                </pre>
-              )}
-            </div>
-          )}
-          {live && (
-            <p style={{ ...lineStyle, marginTop: '12px' }} data-testid="svc-llm">
-              {t.llm_status_label}
-              <span style={{ color: ov?.llm_configured ? 'var(--status-success)' : 'var(--system-text-secondary)' }}>
-                {ov?.llm_configured ? t.llm_status_ready : t.llm_status_missing}
-              </span>
-            </p>
-          )}
-
-          <div className="form-row" style={{ marginTop: '12px' }}>
-            <label className="form-label">{t.model_dir_label}</label>
-            <span style={{ fontSize: '13px', wordBreak: 'break-all' }}>{ov?.model_dir || t.dash}</span>
-          </div>
-          <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
-            <button className="btn btn-secondary btn-sm" onClick={() => invoke('open_folder', { kind: 'models' }).catch(() => {})}>{t.open_models}</button>
-            <button className="btn btn-secondary btn-sm" onClick={() => invoke('open_folder', { kind: 'logs' }).catch(() => {})}>{t.open_logs}</button>
-          </div>
-
-          <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
-            {state === 'stopped' ? (
-              <button className="btn btn-primary btn-accent" data-testid="svc-start" disabled={busy} onClick={() => run('server_set_enabled', { enabled: true })}>
-                {t.start}
-              </button>
-            ) : (
-              <>
-                {state === 'paused' ? (
-                  <button className="btn btn-primary btn-accent" disabled={busy} onClick={() => run('server_set_paused', { paused: false })}>
-                    {t.resume}
-                  </button>
-                ) : (
-                  <button className="btn btn-secondary" data-testid="svc-pause" disabled={busy || !live} onClick={() => run('server_set_paused', { paused: true })}>
-                    {t.pause}
-                  </button>
-                )}
-                <button className="btn btn-secondary" data-testid="svc-stop" disabled={busy} onClick={() => run('server_set_enabled', { enabled: false })}>
-                  {t.stop}
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-link"
+                  aria-expanded={showMissing}
+                  onClick={() => setShowMissing(!showMissing)}
+                >
+                  {t.models_missing_detail}
                 </button>
-              </>
-            )}
+                {showMissing && (
+                  <p className="hint-text hint-warning" style={{ marginBlockStart: '0.25rem', wordBreak: 'break-all' }}>
+                    {fill(t.models_missing_list, { list: missing.join('、') })}
+                  </p>
+                )}
+              </div>
+            </div>
           </div>
-          {live && <p style={hintStyle}>{t.pause_hint}</p>}
-          {error && <p style={{ ...hintStyle, color: 'var(--status-error)' }}>{error}</p>}
+        )}
+
+        {state === 'load_failed' && ov?.load_error && (
+          <div className="card-section">
+            <button
+              type="button"
+              className="btn btn-link"
+              aria-expanded={showDetail}
+              onClick={() => setShowDetail(!showDetail)}
+            >
+              {t.load_error_detail}
+            </button>
+            {showDetail && <pre className="error-pre">{ov.load_error}</pre>}
+          </div>
+        )}
+
+        {/* 模型目录与快捷入口 */}
+        <div className="kv-list" style={{ borderBlockStart: '1px solid var(--border)' }}>
+          <div className="kv-row">
+            <span className="kv-label">{t.model_dir_label}</span>
+            <div className="inline-row inline-nowrap">
+              <span className="code-chip" title={ov?.model_dir || ''}>{ov?.model_dir || t.dash}</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => invoke('open_folder', { kind: 'models' }).catch(() => {})}>
+                {t.open_models}
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => invoke('open_folder', { kind: 'logs' }).catch(() => {})}>
+                {t.open_logs}
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 
       {/* ② 接入地址 */}
-      <section className="settings-section">
-        <h3 className="section-title">{t.svc_network_section}</h3>
-        <div className="card">
-          <div className="form-row">
-            <label className="form-label">{t.lan_label}</label>
-            <span data-testid="svc-lan">{ov?.lan || t.lan_unknown}</span>
+      <section className="card" aria-labelledby="svc-network-heading">
+        <div className="card-header">
+          <h2 id="svc-network-heading" className="card-title">{t.svc_network_section}</h2>
+        </div>
+        <div className="kv-list">
+          <div className="kv-row">
+            <span className="kv-label">{t.lan_label}</span>
+            <div className="inline-row inline-nowrap">
+              <span className="code-chip" data-testid="svc-lan">{ov?.lan || t.lan_unknown}</span>
+              {ov?.lan && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => copy(ov.lan, 'lan')}>
+                  {copied === 'lan' ? t.copied : t.copy}
+                </button>
+              )}
+            </div>
           </div>
-          <div className="form-row">
-            <label className="form-label">{t.wan_label}</label>
-            <input
-              className="input input-long"
-              type="text"
-              value={wanHost}
-              placeholder={t.wan_host_placeholder}
-              onChange={(e) => { setWanHost(e.target.value); setWanDirty(true); }}
-            />
-            <input
-              className="input input-short"
-              type="text"
-              inputMode="numeric"
-              value={wanPort}
-              placeholder={ov ? String(ov.port) : t.wan_port_placeholder}
-              onChange={(e) => { setWanPort(e.target.value.replace(/[^0-9]/g, '')); setWanDirty(true); }}
-            />
-            <button className="btn btn-secondary btn-sm" disabled={busy || !wanDirty} onClick={saveWan}>
-              {wanSaved ? t.saved : t.save}
-            </button>
+
+          <div className="kv-row kv-row-top">
+            <label htmlFor="wan-host-input" className="kv-label">{t.wan_label}</label>
+            <div className="kv-value">
+              <div className="inline-row inline-nowrap">
+                <input
+                  id="wan-host-input"
+                  className="input"
+                  type="text"
+                  value={wanHost}
+                  placeholder={t.wan_host_placeholder}
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  onChange={(e) => { setWanHost(e.target.value); setWanDirty(true); }}
+                />
+                <input
+                  id="wan-port-input"
+                  className="input input-port"
+                  type="text"
+                  inputMode="numeric"
+                  aria-label={t.wan_port_placeholder}
+                  value={wanPort}
+                  placeholder={ov ? String(ov.port) : t.wan_port_placeholder}
+                  onChange={(e) => { setWanPort(e.target.value.replace(/[^0-9]/g, '')); setWanDirty(true); }}
+                />
+                <button
+                  type="button"
+                  className={`btn btn-sm ${wanDirty ? 'btn-primary' : 'btn-secondary'}`}
+                  disabled={busy || !wanDirty}
+                  onClick={saveWan}
+                >
+                  {wanSaved ? t.saved : t.save}
+                </button>
+              </div>
+              <span className="hint-text">{fill(t.wan_hint, { port: ov?.port ?? '' })}</span>
+            </div>
           </div>
-          <p style={hintStyle}>{fill(t.wan_hint, { port: ov?.port ?? '' })}</p>
-          <div className="form-row" style={{ marginTop: '12px' }}>
-            <label className="form-label">{t.fingerprint_label}</label>
-            <code style={{ fontSize: '13px', wordBreak: 'break-all' }}>{ov?.fingerprint ? formatFingerprint(ov.fingerprint) : t.dash}</code>
+
+          <div className="kv-row kv-row-top">
+            <span className="kv-label">{t.fingerprint_label}</span>
+            <div className="kv-value">
+              <div className="inline-row inline-nowrap">
+                <code className="code-chip">{formattedFp || t.dash}</code>
+                {ov?.fingerprint && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => copy(ov.fingerprint, 'fp')}>
+                    {copied === 'fp' ? t.copied : t.copy}
+                  </button>
+                )}
+              </div>
+              <span className="hint-text">{t.fingerprint_hint}</span>
+            </div>
           </div>
-          <p style={hintStyle}>{t.fingerprint_hint}</p>
         </div>
       </section>
     </div>
