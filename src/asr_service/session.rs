@@ -21,7 +21,7 @@ use super::text_stage::{self, TextOpts};
 use crate::config::{AppConfig, ChineseScript};
 use crate::transcription::char_times::{self, CharTime, SliceMap, TsSource};
 use crate::transcription::{self, AccEngine, RemoteEngines};
-use crate::{apply_authoritative_filler_dedup, localrt_session, text_normalizer};
+use crate::{apply_authoritative_filler_dedup_with, localrt_session, text_normalizer};
 use crate::{AccInput, PipelineEvent};
 
 /// 会话结束错误码（见 [`EndPayload::error`]）。
@@ -188,6 +188,7 @@ pub(crate) fn run_remote_session(
                     acc_event_tx,
                     REMOTE_GEN,
                     params.word_times,
+                    params.enhanced_disfluency,
                 )
             })
         });
@@ -324,27 +325,42 @@ pub(crate) fn run_remote_session(
         }
         None => (String::new(), String::new(), false, None),
     };
-    // 与本机同一收尾：滑窗终稿去口水重复 ⇒ 繁简规整。精解为空（失败 / 无语音）⇒ 退回预览收尾文本。
+    // 与本机同一收尾：滑窗终稿去口水重复（带时间戳与增强开关）⇒ 繁简规整。精解为空（失败 / 无语音）⇒ 退回预览收尾文本并同样过一遍去口水。
     let raw_joined = format!("{committed}{last_window}");
-    let joined = apply_authoritative_filler_dedup(&raw_joined);
-    let pcm_secs = pcm.len() as f32 / 16000.0;
-    // S9：终稿来源文字的逐字录音时间（精解 = 换算 + 去口水搬运；整段兜底 = T4）。
-    let (final_src, src_times) = if !joined.trim().is_empty() {
-        let n = raw_joined.chars().count();
-        let mut t = acc_times
-            .filter(|t| t.len() == n)
-            .unwrap_or_else(|| vec![None; n]);
+    let raw_n = raw_joined.chars().count();
+    let mut mapped_acc_times = acc_times.filter(|t| t.len() == raw_n);
+    if let Some(t) = mapped_acc_times.as_mut() {
         slices
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .map_times(&mut t);
+            .map_times(t);
+    }
+    let joined = apply_authoritative_filler_dedup_with(
+        &raw_joined,
+        mapped_acc_times.as_deref(),
+        params.enhanced_disfluency,
+    );
+    let pcm_secs = pcm.len() as f32 / 16000.0;
+    // S9：终稿来源文字的逐字录音时间（精解 = 换算 + 去口水搬运；整段兜底 = T4 + 去口水搬运）。
+    let (final_src, src_times) = if !joined.trim().is_empty() {
+        let t = mapped_acc_times.unwrap_or_else(|| vec![None; raw_n]);
         let t = char_times::transfer(&raw_joined, &t, &joined);
         (joined, t)
     } else if vp_dropped_all {
         (String::new(), Vec::new())
     } else {
-        let t = whole_fallback_times(slot, &pcm, &preview_text, &composer, params.word_times);
-        (preview_text, t)
+        let raw_t = whole_fallback_times(slot, &pcm, &preview_text, &composer, params.word_times);
+        let cleaned = apply_authoritative_filler_dedup_with(
+            &preview_text,
+            Some(&raw_t),
+            params.enhanced_disfluency,
+        );
+        let t = if cleaned == preview_text {
+            raw_t
+        } else {
+            char_times::transfer(&preview_text, &raw_t, &cleaned)
+        };
+        (cleaned, t)
     };
     let text = text_normalizer::normalize_text_for_language(final_src.trim(), script);
     let times = char_times::transfer(&final_src, &src_times, &text);

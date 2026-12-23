@@ -1672,17 +1672,30 @@ fn strip_punctuation_node(final_text: String, enabled: bool) -> String {
 }
 
 fn apply_authoritative_filler_dedup(text: &str) -> String {
+    apply_authoritative_filler_dedup_with(text, None, false)
+}
+
+fn apply_authoritative_filler_dedup_with(
+    text: &str,
+    times: Option<&[Option<transcription::char_times::CharTime>]>,
+    enhanced: bool,
+) -> String {
     let t0 = std::time::Instant::now();
-    let stripped = text_normalizer::strip_fillers_conservative(text);
+    let cfg = disfluency::DisfluencyConfig::from_enabled(enhanced);
+    let stripped = disfluency::clean_disfluencies(text, times, &cfg);
     if log::log_enabled!(log::Level::Debug) {
         log::debug!(
-            "[DBG-441] filler once: chars={} ms={:.3}",
+            "[DBG-441] filler once (enhanced={enhanced}): chars={} ms={:.3}",
             text.chars().count(),
             t0.elapsed().as_secs_f64() * 1000.0
         );
     }
     if stripped != text {
-        log::info!("Authoritative filler dedup: '{}' -> '{}'", text, stripped);
+        log::info!(
+            "Authoritative filler dedup (enhanced={enhanced}): '{}' -> '{}'",
+            text,
+            stripped
+        );
     }
     stripped
 }

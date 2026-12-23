@@ -1006,6 +1006,10 @@ impl Conn {
                 .flatten(),
             // 终稿要不要精确逐字时间；缺省要（第三方字幕等用途），飞音输入法传 false 换松键更快出终稿。
             word_times: p["feiyin"]["word_times"].as_bool().unwrap_or(true),
+            // 增强结巴 / 口水 / 重复词优化；缺省 false（回落现有保守规则）。
+            enhanced_disfluency: p["feiyin"]["enhanced_disfluency"]
+                .as_bool()
+                .unwrap_or(false),
         };
         let (session, rx) = self.shared.core.open(&params);
         self.task = Some(Task {
@@ -1469,6 +1473,7 @@ mod tests {
             r#"optimize:p["feiyin"]["output_optimization_enabled"].as_bool().unwrap_or(false)"#,
             r#"translate:p["translation_enabled"].as_bool().unwrap_or(false)"#,
             r#"word_times:p["feiyin"]["word_times"].as_bool().unwrap_or(true)"#,
+            r#"enhanced_disfluency:p["feiyin"]["enhanced_disfluency"].as_bool().unwrap_or(false)"#,
         ] {
             assert!(compact.contains(needle), "缺少：{needle}");
         }

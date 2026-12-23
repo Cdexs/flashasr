@@ -196,6 +196,10 @@ pub(crate) struct OpenParams {
     ///（省 ~0.25s；接缝仍按上一窗逐字时间切，同本机 PIPE-SPEED-457），终稿 `words` 时间改为估算。
     #[serde(default = "yes")]
     pub word_times: bool,
+    /// 启用增强结巴 / 口水 / 重复词优化（`feiyin.enhanced_disfluency`，默认关）。
+    /// 关 ⇒ 回落既有保守规则；开 ⇒ 启用 `disfluency` A+B 增强管线。
+    #[serde(default)]
+    pub enhanced_disfluency: bool,
 }
 
 /// FLASH-P2-05：终端带来的场景（帧与网关共用，不依赖 `scene` 模块；内核换算成 `SceneContext`）。
@@ -232,6 +236,7 @@ impl Default for OpenParams {
             optimize: false,
             scene: None,
             word_times: true,
+            enhanced_disfluency: false,
         }
     }
 }
