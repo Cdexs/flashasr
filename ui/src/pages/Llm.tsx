@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Strings, TranslationKey } from '../i18n';
 import { errKey } from '../api';
 
-// FLASH-P2b-03：输出优化大模型（服务端统一配置）。版式沿用 voice-ime 设置界面「输出优化」页。
+// FLASH-P2b-03：输出优化大模型（服务端统一配置）。
 // 改动自动保存（停止输入 0.6 秒后写一次，引擎随即热重载）；改地址 / 密钥 / 模型 ⇒ 须重新测试才能启用。
 
 interface LlmConfig {
@@ -34,6 +34,7 @@ const LlmPage: React.FC<{ t: Strings }> = ({ t }) => {
   const [saveErr, setSaveErr] = useState('');
   const [saved, setSaved] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [showKey, setShowKey] = useState(false);
   const [testResult, setTestResult] = useState<{ msg: string; success: boolean } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -65,15 +66,16 @@ const LlmPage: React.FC<{ t: Strings }> = ({ t }) => {
 
   if (loadErr) {
     return (
-      <div className="settings-page">
-        <h2 className="page-title">{t.llm_title}</h2>
-        <div className="card"><p style={{ color: 'var(--status-error)', margin: 0 }}>{loadErr}</p></div>
+      <div className="page-container">
+        <header className="page-header">
+          <h1 className="page-title">{t.llm_title}</h1>
+        </header>
+        <div className="status-banner error" role="alert">{loadErr}</div>
       </div>
     );
   }
   if (!llm) return <div className="loading-state">{t.app_loading}</div>;
 
-  // 改地址 / 密钥 / 模型 ⇒ 之前的测试结果作废，且关掉启用（未验证的配置不得生效）。
   const editField = (field: 'api_url' | 'api_key' | 'model', value: string) =>
     save({ ...llm, [field]: value, connectivity_verified: false, enabled: false });
 
@@ -98,72 +100,138 @@ const LlmPage: React.FC<{ t: Strings }> = ({ t }) => {
     }
   };
 
-  const statusClass = llm.connectivity_verified ? 'success' : '';
-  const statusText = llm.connectivity_verified ? t.llm_test_success : t.llm_status_untested;
-
   return (
-    <div className="settings-page">
-      <h2 className="page-title">{t.llm_title}</h2>
-      <p className="form-hint" style={{ margin: '0 0 16px', lineHeight: 1.6 }}>{t.llm_intro}</p>
-
-      <section className="settings-section">
-        <div className="toggle-row">
-          <label className="toggle-switch card" style={{ border: 'none', boxShadow: 'none', padding: '8px 0', marginBottom: 0 }}>
-            <input
-              type="checkbox"
-              checked={llm.enabled}
-              onChange={(e) => {
-                if (e.target.checked && !canEnable) return;
-                save({ ...llm, enabled: e.target.checked }, true);
-              }}
-              className="toggle-input"
-              data-testid="llm-enable"
-            />
-            <span className="toggle-track"></span>
-            <span className="toggle-label" style={{ fontWeight: 600 }}>{t.llm_enable}</span>
-          </label>
+    <div className="page-container">
+      <header className="page-header">
+        <div className="page-title-group">
+          <h1 className="page-title">{t.llm_title}</h1>
+          <p className="page-subtitle">{t.llm_intro}</p>
         </div>
-        {!canEnable && (
-          <p className="form-hint" style={{ color: 'var(--brand-primary)', marginTop: '4px', paddingLeft: '8px' }}>{t.llm_gate_hint}</p>
-        )}
-      </section>
+      </header>
 
-      <section className="settings-section">
-        <h3 className="section-title">{t.llm_api_config}</h3>
-        <div className="card llm-api-card">
-          <div className="llm-form-grid">
-            <div className="llm-form-field">
-              <label className="llm-form-label">{t.llm_api_url}</label>
-              <input type="text" value={llm.api_url} onChange={(e) => editField('api_url', e.target.value)} className="llm-input" placeholder="https://api.deepseek.com/v1" />
+      <section className="card" aria-labelledby="llm-api-heading">
+        {/* 启用开关 + 状态徽章 */}
+        <div className="card-section">
+          <div className="llm-enable-bar">
+            <div className="llm-enable-meta">
+              <span className="switch-label">{t.llm_enable}</span>
+              <span className={`pill ${llm.connectivity_verified ? 'pill-success' : 'pill-neutral'}`}>
+                <span className={`status-dot ${llm.connectivity_verified ? 'running' : 'stopped'}`} aria-hidden="true" />
+                {llm.connectivity_verified ? t.llm_test_success : t.llm_status_untested}
+              </span>
             </div>
-            <div className="llm-form-field">
-              <label className="llm-form-label">{t.llm_api_key}</label>
-              <input type="password" value={llm.api_key} onChange={(e) => editField('api_key', e.target.value)} className="llm-input" placeholder="sk-..." />
-            </div>
-            <div className="llm-form-field">
-              <label className="llm-form-label">{t.llm_model}</label>
-              <div className="llm-model-row">
-                <input type="text" value={llm.model} onChange={(e) => editField('model', e.target.value)} className="llm-input" placeholder="deepseek-chat" />
-                <button onClick={handleTest} disabled={testing} className="btn btn-primary llm-test-btn" data-testid="llm-test">
-                  {testing ? t.llm_testing : t.llm_test_connection}
-                </button>
-              </div>
-            </div>
-            <div className="llm-form-field">
-              <label className="llm-form-label"></label>
-              <div className={`llm-status-bar ${statusClass}`}>
-                <span className="llm-status-dot"></span>
-                <span>{statusText}</span>
-              </div>
-            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={llm.enabled}
+                onChange={(e) => {
+                  if (e.target.checked && !canEnable) return;
+                  save({ ...llm, enabled: e.target.checked }, true);
+                }}
+                className="switch-input"
+                data-testid="llm-enable"
+                aria-label={t.llm_enable}
+              />
+              <span className="switch-track" aria-hidden="true" />
+            </label>
           </div>
-          {testResult && (
-            <div className={`llm-result-badge ${testResult.success ? 'success' : 'error'}`}>{testResult.msg}</div>
+          {!canEnable && (
+            <p className="hint-text" style={{ marginBlockStart: '0.375rem' }}>{t.llm_gate_hint}</p>
           )}
         </div>
-        {saved && <p className="form-hint" style={{ color: 'var(--status-success)', marginTop: '8px' }}>{t.llm_saved_hint}</p>}
-        {saveErr && <p className="form-hint" style={{ color: 'var(--status-error)', marginTop: '8px' }}>{saveErr}</p>}
+
+        {/* API 表单 */}
+        <div className="card-header">
+          <h2 id="llm-api-heading" className="card-title">{t.llm_api_config}</h2>
+          {saved && <span className="pill pill-success" role="status">{t.llm_saved_hint}</span>}
+        </div>
+        <div className="kv-list">
+          <div className="kv-row">
+            <label htmlFor="llm-api-url" className="kv-label">{t.llm_api_url}</label>
+            <input
+              id="llm-api-url"
+              type="url"
+              value={llm.api_url}
+              onChange={(e) => editField('api_url', e.target.value)}
+              className="input mono"
+              placeholder="https://api.deepseek.com/v1"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+            />
+          </div>
+          <div className="kv-row">
+            <label htmlFor="llm-api-key" className="kv-label">{t.llm_api_key}</label>
+            <div className="input-secret-wrap">
+              <input
+                id="llm-api-key"
+                type={showKey ? 'text' : 'password'}
+                value={llm.api_key}
+                onChange={(e) => editField('api_key', e.target.value)}
+                className="input mono"
+                placeholder="sk-..."
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="input-adorn-btn"
+                aria-pressed={showKey}
+                aria-label={showKey ? t.hide_secret : t.show_secret}
+                onClick={() => setShowKey(!showKey)}
+              >
+                {showKey ? (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 11-4.24-4.24" />
+                    <path d="M1 1l22 22" />
+                  </svg>
+                ) : (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                )}
+              </button>
+            </div>
+          </div>
+          <div className="kv-row">
+            <label htmlFor="llm-model" className="kv-label">{t.llm_model}</label>
+            <div className="input-group">
+              <input
+                id="llm-model"
+                type="text"
+                value={llm.model}
+                onChange={(e) => editField('model', e.target.value)}
+                className="input mono"
+                placeholder="deepseek-chat"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                onClick={handleTest}
+                disabled={testing}
+                className="btn btn-primary"
+                data-testid="llm-test"
+              >
+                {testing ? t.llm_testing : t.llm_test_connection}
+              </button>
+            </div>
+          </div>
+        </div>
       </section>
+
+      {testResult && (
+        <div className={`status-banner ${testResult.success ? 'success' : 'error'}`} role="status">
+          <span aria-hidden="true">{testResult.success ? '✓' : '✕'}</span>
+          <span>{testResult.msg}</span>
+        </div>
+      )}
+      {saveErr && <div className="status-banner error" role="alert">{saveErr}</div>}
     </div>
   );
 };

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Strings } from '../i18n';
+import { BrandMark } from '../components/BrandMark';
 
 // FLASH-P2b-03：关于页 —— 名称、版本、程序文件夹（配置 / 配对 / 声纹 / 统计 / 日志都在这里）。
 
@@ -11,30 +12,57 @@ interface AppInfo {
 
 const AboutPage: React.FC<{ t: Strings }> = ({ t }) => {
   const [info, setInfo] = useState<AppInfo | null>(null);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     invoke<AppInfo>('app_info').then(setInfo).catch(() => {});
   }, []);
 
+  const copyDir = async () => {
+    if (!info?.data_dir) return;
+    try {
+      await navigator.clipboard.writeText(info.data_dir);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch (e) {
+      console.error('Copy failed:', e);
+    }
+  };
+
   return (
-    <div className="settings-page">
-      <section className="settings-section">
-        <div className="card" style={{ textAlign: 'center', padding: '32px 24px' }}>
-          <h2 className="page-title" style={{ marginBottom: '4px' }}>{t.about_title}</h2>
-          <p style={{ color: 'var(--system-text-secondary)', margin: '0 0 16px' }}>{t.about_subtitle}</p>
-          <p style={{ margin: 0 }} data-testid="about-version">{t.about_version} {info?.version ?? t.dash}</p>
-        </div>
+    <div className="page-container">
+      <section className="card about-hero">
+        <BrandMark size="lg" />
+        <h1 className="about-title">{t.about_title}</h1>
+        <p className="about-tagline">{t.about_subtitle}</p>
+        <span className="pill pill-brand mono" data-testid="about-version">
+          {t.about_version} {info?.version ?? t.dash}
+        </span>
       </section>
-      <section className="settings-section">
-        <div className="card">
-          <div className="form-row">
-            <label className="form-label">{t.about_data_dir}</label>
-            <span style={{ fontSize: '13px', wordBreak: 'break-all' }}>{info?.data_dir ?? t.dash}</span>
+
+      <section className="card">
+        <div className="kv-list">
+          <div className="kv-row kv-row-top">
+            <span className="kv-label">{t.about_data_dir}</span>
+            <div className="kv-value">
+              <div className="inline-row inline-nowrap">
+                <span className="code-chip">{info?.data_dir ?? t.dash}</span>
+                {info?.data_dir && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={copyDir}>
+                    {copied ? t.copied : t.copy}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => invoke('open_folder', { kind: 'logs' }).catch(() => {})}
+                >
+                  {t.open_logs}
+                </button>
+              </div>
+              <span className="hint-text">{t.about_data_hint}</span>
+            </div>
           </div>
-          <p className="form-hint" style={{ margin: '8px 0 0' }}>{t.about_data_hint}</p>
-          <button className="btn btn-secondary btn-sm" style={{ marginTop: '12px' }} onClick={() => invoke('open_folder', { kind: 'logs' }).catch(() => {})}>
-            {t.open_logs}
-          </button>
         </div>
       </section>
     </div>
