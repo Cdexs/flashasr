@@ -265,6 +265,12 @@ class MessageTests(unittest.TestCase):
                          {"header": {"action": "finish-task", "task_id": "t1", "streaming": "duplex"},
                           "payload": {"input": {}}})
 
+    def test_run_task_enhanced_disfluency(self):
+        m_default = c.build_run_task("t1", "dev1", "pc")
+        self.assertNotIn("enhanced_disfluency", m_default["payload"]["parameters"]["feiyin"])
+        m_on = c.build_run_task("t1", "dev1", "pc", enhanced_disfluency=True)
+        self.assertIs(m_on["payload"]["parameters"]["feiyin"]["enhanced_disfluency"], True)
+
     def test_build_messages_with_user_and_pair_code(self):
         # 1. build_pair_terminal
         pt = c.build_pair_terminal("task_pt_01", "Gavin01", "CPU-9F8A", "WorkPC", "123456")

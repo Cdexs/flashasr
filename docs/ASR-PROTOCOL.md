@@ -173,10 +173,11 @@ Authorization: Bearer <key>
 | `parameters.feiyin.strip_trailing_punct` | | `false` | 去掉句末标点（句中标点保留） |
 | `parameters.feiyin.chinese_script` | | 服务端设置 | `"simplified"` / `"traditional"`；其它值 ⇒ 跟服务端设置 |
 | `parameters.feiyin.word_times` | | `true` | 终稿要不要精确逐字时间；`false` ⇒ 说完后最后一段不做强制对齐（终稿约快 0.25s，最后一段时间改估算，文字不变） |
+| `parameters.feiyin.enhanced_disfluency` | | `false` | 启用增强结巴 / 口水 / 重复词优化；`false` 或缺省 ⇒ 回落既有保守规则，`true` ⇒ 启用 A+B 增强管线（句前/句中/句尾纯犹豫词、口水词桥接、`CharTime` 停顿特征、同音截断前缀重说；无停顿单字 2 连叠保留） |
 | `parameters.feiyin.scene` | | 未知场景 | 输入场景，供输出优化 / 大模型翻译调整写法：`{"kind": "chat", "style_hint": "", "multiline_safe": false}`。`kind` 取 `chat` / `agent` / `email` / `doc` / `ide_terminal` / `browser`，其它 ⇒ 未知；`style_hint` 自由文字风格提示（如「正式」）；`multiline_safe` = 目标输入框能否接受换行。窗口标题、程序名**不要传**（隐私） |
 | `header.streaming`、`payload.task_group / task / function / model / input` | | — | 服务端忽略，照百炼写即可（方便同一份代码对接百炼） |
 
-**固定内置、不可关**：同音字纠错、去口水词与口吃重复、无效文本判定（只有「嗯啊」之类 ⇒ 终稿为空）。
+**固定内置、不可关**：同音字纠错、基础去口水词与口吃重复（可通过 `feiyin.enhanced_disfluency` 升级为增强档）、无效文本判定（只有「嗯啊」之类 ⇒ 终稿为空）。
 
 **声纹**：服务端将声纹挂载在 **`user_id`** 维度下（同一用户的电脑、手机终端共享），攒够后自动剔除别人的声音。可由用户主动重置（§5.5），或当该用户全部终端均被撤销时清理。
 

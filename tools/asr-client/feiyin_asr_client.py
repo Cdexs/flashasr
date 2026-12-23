@@ -629,13 +629,16 @@ def build_update_wordbook(task_id, user_words, user_id=None, device_id=None, dev
 
 
 def build_run_task(task_id, device_id, device_name, *, user_id=None, pair_code=None,
-                   itn=True, punct=True, translate=False, vocab=None):
+                   itn=True, punct=True, translate=False, vocab=None,
+                   enhanced_disfluency=False):
     """§4.1 run-task。字段名与文档一致；vocabulary 仅在给了热词时出现。"""
     feiyin = {"device_id": device_id, "device_name": device_name}
     if user_id:
         feiyin["user_id"] = user_id
     if pair_code:
         feiyin["pair_code"] = pair_code
+    if enhanced_disfluency:
+        feiyin["enhanced_disfluency"] = True
     params = {
         "format": "pcm",
         "sample_rate": SAMPLE_RATE,
@@ -771,6 +774,7 @@ def run_recognition(ws, pcm, args, device_id, device_name, printer):
         pair_code=getattr(args, "pair_code", None),
         itn=not args.no_itn, punct=not args.no_punct,
         translate=args.translate, vocab=args.vocab_list,
+        enhanced_disfluency=getattr(args, "enhanced_disfluency", False),
     )
     ws.send_text(json.dumps(msg))
     sender, errors = None, []
@@ -848,6 +852,8 @@ def build_parser():
     p.add_argument("--no-itn", action="store_true", help="关闭数字规整（§4.1）")
     p.add_argument("--no-punct", action="store_true", help="关闭标点（§4.1）")
     p.add_argument("--translate", action="store_true", help="终稿附译文（§5.3）")
+    p.add_argument("--enhanced-disfluency", action="store_true",
+                   help="启用增强结巴/口水/重复词优化（§4.1 feiyin.enhanced_disfluency）")
     p.add_argument("--vocab", default="", help="热词，逗号分隔（§4.1 vocabulary）")
     p.add_argument("--json", action="store_true", help="每个事件原样输出一行 JSON")
     p.add_argument("--timeout", type=float, default=60.0, help="等待服务端事件的超时秒数，默认 60")

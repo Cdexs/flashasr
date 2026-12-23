@@ -24,6 +24,8 @@ pub(crate) fn run_acc_windows(
     session_generation: u64,
     // 远程终端要不要最后一窗的精确逐字时间（`feiyin.word_times`）；不要 ⇒ 最后一窗同本机不对齐。
     align_last_window: bool,
+    // 启用增强结巴 / 口水 / 重复词优化（`feiyin.enhanced_disfluency`）。
+    enhanced_disfluency: bool,
 ) -> (String, String, bool, f64, bool, AccTimes) {
     // ── SLIDING-WINDOW-367：滑动窗口（当前片+前1~3，12s 封顶）──
     // （阶段四·B）窗口解码投**并发池**（默认并发度 2，设 1 退顺序），
@@ -279,7 +281,20 @@ pub(crate) fn run_acc_windows(
                                                                 seq, ws, we, smp, partial, None, win_abs_start, win_split_abs,
                                                             );
                                                             if let Some(raw_candidate) = out.last() {
-                                                                let candidate = apply_authoritative_filler_dedup(raw_candidate);
+                                                                let probe_raw_times = (timed || enhanced_disfluency)
+                                                                    .then(|| probe.full_times());
+                                                                let dedup_times = probe_raw_times
+                                                                    .as_ref()
+                                                                    .map(|ts| {
+                                                                        ts.iter()
+                                                                            .map(|o| o.map(aligned_char_time))
+                                                                            .collect::<Vec<_>>()
+                                                                    });
+                                                                let candidate = apply_authoritative_filler_dedup_with(
+                                                                    raw_candidate,
+                                                                    dedup_times.as_deref(),
+                                                                    enhanced_disfluency,
+                                                                );
                                                                 let cand_len = candidate.chars().count();
                                                                 let shown = partial_shown_len
                                                                     .max(last_authoritative.chars().count());
@@ -311,7 +326,8 @@ pub(crate) fn run_acc_windows(
                                                                         has_hole: false,
                                                                         // S9：半截结果本身无时间（`None` 字由会话侧估算）。
                                                                         acc_times: timed.then(|| {
-                                                                            acc_times_for(raw_candidate, probe.full_times(), &candidate)
+                                                                            let ts = probe_raw_times.unwrap_or_default();
+                                                                            acc_times_for(raw_candidate, ts, &candidate)
                                                                         }),
                                                                         acc_text: candidate,
                                                                         replace_all: true,
@@ -594,15 +610,23 @@ pub(crate) fn run_acc_windows(
                                 // （全剔窗复用）与 `acc_text` 同取这一份已去重文本。
                                 // S9：只有「拼接器当前全文」才取得到时间（一次排空多窗时，中间几条无时间）。
                                 // 只有远程才留一份去重前原文（本机不多一次拷贝）。
-                                let raw = if timed {
+                                let raw = if timed || enhanced_disfluency {
                                     ordered
                                         .timed_snapshot(&authoritative)
                                         .map(|t| (authoritative.clone(), t))
                                 } else {
                                     None
                                 };
-                                let authoritative =
-                                    apply_authoritative_filler_dedup(&authoritative);
+                                let dedup_times = raw.as_ref().map(|(_, ts)| {
+                                    ts.iter()
+                                        .map(|o| o.map(aligned_char_time))
+                                        .collect::<Vec<_>>()
+                                });
+                                let authoritative = apply_authoritative_filler_dedup_with(
+                                    &authoritative,
+                                    dedup_times.as_deref(),
+                                    enhanced_disfluency,
+                                );
                                 let acc_times = timed.then(|| match raw {
                                     Some((r, t)) => acc_times_for(&r, t, &authoritative),
                                     None => vec![None; authoritative.chars().count()],
@@ -694,11 +718,24 @@ pub(crate) fn run_acc_windows(
                     let abs: Vec<(f32, f32)> =
                         times.iter().map(|&(a, b)| (abs0 + a, abs0 + b)).collect();
                     if let Some(raw_full) = ordered.refine_times(seq, abs) {
-                        let full = apply_authoritative_filler_dedup(&raw_full);
+                        let full_raw_times = (timed || enhanced_disfluency)
+                            .then(|| ordered.full_times());
+                        let dedup_times = full_raw_times.as_ref().map(|ts| {
+                            ts.iter()
+                                .map(|o| o.map(aligned_char_time))
+                                .collect::<Vec<_>>()
+                        });
+                        let full = apply_authoritative_filler_dedup_with(
+                            &raw_full,
+                            dedup_times.as_deref(),
+                            enhanced_disfluency,
+                        );
                         // S9：重拼后时间才齐。文字没变不另发回灌（回灌节奏逐位不变），
                         // 时间留到下一次回灌 / 收尾 `finish_timed` 带出。
-                        let acc_times =
-                            timed.then(|| acc_times_for(&raw_full, ordered.full_times(), &full));
+                        let acc_times = timed.then(|| {
+                            let ts = full_raw_times.unwrap_or_default();
+                            acc_times_for(&raw_full, ts, &full)
+                        });
                         if timed {
                             // 同一段文字的更准时间 ⇒ full_drop 窗复用时也拿这份。
                             last_authoritative_times = acc_times.clone();

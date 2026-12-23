@@ -1619,13 +1619,17 @@ fn build_format_instruction_block(_multiline_safe: bool) -> &'static str {
     // 顶部元规则（L0/L1 胜 L2/L3）保证，不再需要自然语言覆盖声明。
     "Formatted Output:\
     \nF1. Filler Removal: Remove pure filler words that carry no semantic meaning \
-    (Chinese 嗯/啊/额/呃, English um/uh). Remove discourse markers \
-    (那个/就是/然后/like/you know) ONLY when they add no semantic content; \
-    keep them when they bear meaning (e.g., sequence or causal relation).\
+    in leading, mid-sentence, or trailing positions \
+    (Chinese 嗯/啊/额/呃/呃啊/嗯哼/唔, English um/uh/erm/hmm). Remove discourse markers \
+    (那个/就是/然后/就是说/那个啥/like/you know) ONLY when they add no semantic content; \
+    keep them when they bear meaning (e.g., sequence, reference, or causal relation), \
+    and never strip meaningful modal particles or words containing 额 (e.g., 额外/额度/余额/好啊/走吧).\
     \nF2. Self-Correction: When the speaker corrects themselves \
     (e.g., \"周三开会……不对，周四\" → \"周四开会\"), keep the final corrected version \
-    and drop the retracted fragment. Clean up immediate stutters \
-    (repeated adjacent words like \"我我我\" → \"我\")."
+    and drop the retracted fragment. Clean up immediate or filler-bridged stutters \
+    and phonetic truncated restarts (e.g., \"我我我\" → \"我\", \"然后，呃，然后\" → \"然后\", \
+    \"你们的支，你们的知识\" → \"你们的知识\"), while preserving valid reduplications \
+    like 金灿灿/傻兮兮/看看/研究研究/对对对."
 }
 
 // ============================================================
