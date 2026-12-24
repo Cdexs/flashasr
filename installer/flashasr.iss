@@ -102,6 +102,7 @@ Source: "..\Publish\vcomp140.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; ---- 外置规则表（引擎从程序同级读取）----
 Source: "..\Publish\itn-rules.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\Publish\homophone-rules.toml"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\Publish\disfluency-rules.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\Publish\scene-rules.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\Publish\wordbook-rules.toml"; DestDir: "{app}"; Flags: ignoreversion
 
