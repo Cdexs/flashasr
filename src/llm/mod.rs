@@ -7,9 +7,9 @@ use crate::config::{LlmConfig, TranslationLanguage};
 use crate::scene::{build_scene_prompt_block, SceneContext};
 use crate::wordbook::{WordbookCache, WordbookEntry};
 
-// FMT-LLM-002: 性能优先的快速重试策略。仅在连接失败时等待 300ms 重试 1 次；
-// 单次请求超时均为 8s（不再升到 15s），失败后立即回退至优化前文本并由调用方触发短时熔断。
-const ATTEMPT_TIMEOUTS: [Duration; 2] = [Duration::from_secs(8), Duration::from_secs(8)];
+// FMT-LLM-002: 性能优先的快速重试策略。首轮超时 1s；仅在连接失败时等待 300ms 重试 1 次（超时 2s），
+// 失败后立即回退至优化前文本并由调用方触发短时熔断。
+const ATTEMPT_TIMEOUTS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 const MAX_ATTEMPTS: usize = ATTEMPT_TIMEOUTS.len();
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // LLM-CONN-POOL-028: 连接池空闲连接超时。必须显著小于服务端 keep-alive（DeepSeek ~60s）：
@@ -3402,14 +3402,14 @@ mod tests {
 
     #[test]
     fn fmt_llm_002_fast_connect_retry_policy() {
-        // 仅允许 2 次尝试（首次 + 连接失败后 300ms 重试 1 次），单次超时统一为 8s
+        // 仅允许 2 次尝试（首次 1s + 连接失败后 300ms 重试 1 次 2s）
         assert_eq!(
             ATTEMPT_TIMEOUTS.len(),
             2,
             "must have exactly 2 attempt timeouts"
         );
-        assert_eq!(ATTEMPT_TIMEOUTS[0], std::time::Duration::from_secs(8));
-        assert_eq!(ATTEMPT_TIMEOUTS[1], std::time::Duration::from_secs(8));
+        assert_eq!(ATTEMPT_TIMEOUTS[0], std::time::Duration::from_secs(1));
+        assert_eq!(ATTEMPT_TIMEOUTS[1], std::time::Duration::from_secs(2));
         assert_eq!(RETRY_DELAY, std::time::Duration::from_millis(300));
     }
 
