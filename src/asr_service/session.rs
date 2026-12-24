@@ -274,17 +274,17 @@ pub(crate) fn run_remote_session(
                 }
             };
             if push {
-                // S10：预览也过内置节点（同音 / 数字规整 / 关标点全剥）。
-                let (text, times) =
-                    text_stage::apply_preview(composer.display(), composer.display_times(), &opts);
+                // S10：预览单趟过内置节点（同音 / 数字规整 / 关标点全剥 / 繁简）并同步算未稳定字数。
+                let (text, times, tentative) = text_stage::apply_preview_with_tentative(
+                    composer.display(),
+                    composer.display_times(),
+                    composer.tentative(),
+                    &opts,
+                );
                 emit(ResultPayload {
                     is_final: false,
                     words: result_words(&text, &times, known_end(&times)),
-                    tentative: text_stage::preview_tentative(
-                        composer.display(),
-                        composer.tentative(),
-                        &opts,
-                    ),
+                    tentative,
                     text,
                     translation: None,
                     ..Default::default()
@@ -668,22 +668,13 @@ mod tests {
             "生产区应有 {acc_punct}"
         );
 
-        // 2. 节点调用次数：apply_preview / preview_tentative / apply_final 各恰 1 次。
-        let apply_preview = concat!("text_stage::", "apply_preview", "(");
-        let preview_tentative = concat!("text_stage::", "preview_tentative", "(");
+        // 2. 节点调用次数：apply_preview_with_tentative / apply_final_with 各恰 1 次。
+        let apply_preview = concat!("text_stage::", "apply_preview_with_tentative", "(");
         // FLASH-P2-05：会话改调 `apply_final_with`（同一节点链 + 附带产物）。
         let apply_final = concat!("text_stage::", "apply_final_with", "(");
         let n_preview = prod.iter().filter(|l| l.contains(apply_preview)).count();
-        let n_tentative = prod
-            .iter()
-            .filter(|l| l.contains(preview_tentative))
-            .count();
         let n_final = prod.iter().filter(|l| l.contains(apply_final)).count();
         assert_eq!(n_preview, 1, "{apply_preview} 应恰 1 次，实际 {n_preview}");
-        assert_eq!(
-            n_tentative, 1,
-            "{preview_tentative} 应恰 1 次，实际 {n_tentative}"
-        );
         assert_eq!(n_final, 1, "{apply_final} 应恰 1 次，实际 {n_final}");
 
         // 3. translate 只在 `if translate` 分支内：
