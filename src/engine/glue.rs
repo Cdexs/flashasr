@@ -1680,24 +1680,36 @@ fn apply_authoritative_filler_dedup_with(
     times: Option<&[Option<transcription::char_times::CharTime>]>,
     enhanced: bool,
 ) -> String {
+    apply_authoritative_filler_dedup_with_times(text, times, enhanced).0
+}
+
+fn apply_authoritative_filler_dedup_with_times(
+    text: &str,
+    times: Option<&[Option<transcription::char_times::CharTime>]>,
+    enhanced: bool,
+) -> (
+    String,
+    Option<Vec<Option<transcription::char_times::CharTime>>>,
+) {
     let t0 = std::time::Instant::now();
     let cfg = disfluency::DisfluencyConfig::from_enabled(enhanced);
-    let stripped = disfluency::clean_disfluencies(text, times, &cfg);
+    let (stripped, tracked_times) = disfluency::clean_disfluencies_with_times(text, times, &cfg);
     if log::log_enabled!(log::Level::Debug) {
         log::debug!(
-            "[DBG-441] filler once (enhanced={enhanced}): chars={} ms={:.3}",
+            "[DBG-441] filler once (enhanced={enhanced}): chars={} out_chars={} ms={:.3}",
             text.chars().count(),
+            stripped.chars().count(),
             t0.elapsed().as_secs_f64() * 1000.0
         );
+        if stripped != text {
+            log::debug!(
+                "Authoritative filler dedup (enhanced={enhanced}): '{}' -> '{}'",
+                text,
+                stripped
+            );
+        }
     }
-    if stripped != text {
-        log::info!(
-            "Authoritative filler dedup (enhanced={enhanced}): '{}' -> '{}'",
-            text,
-            stripped
-        );
-    }
-    stripped
+    (stripped, tracked_times)
 }
 
 // MACOS-P4-NEUTRAL-001: 原 #[cfg(target_os = "windows")] 去除——平台中立纯 Rust，run_pipeline_core 调用，对 Windows 为 no-op。

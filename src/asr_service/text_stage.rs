@@ -252,7 +252,8 @@ fn llm_optimize(
     let script_instruction = text_normalizer::script_instruction(raw_text, o.script);
     // FLASH-P2-05：用终端带来的场景（没带 ⇒ 未知、不多行）。窗口标题不外发。
     let custom_words = (!o.vocabulary.is_empty()).then_some(o.vocabulary.as_slice());
-    match rt.block_on(client.optimize_with_words(
+    let t_llm = std::time::Instant::now();
+    let res = rt.block_on(client.optimize_with_words(
         pre_llm_text,
         script_instruction,
         o.punctuation,
@@ -260,7 +261,16 @@ fn llm_optimize(
         o.scene.multiline_safe,
         false,
         custom_words,
-    )) {
+    ));
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[PERF-LLM] optimize ok={} in_chars={} ms={:.1}",
+            res.is_ok(),
+            pre_llm_text.chars().count(),
+            t_llm.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    match res {
         Ok(r) if !r.text.trim().is_empty() => {
             // 同本机 FMT-LLM-005：大模型输出只做繁简（不动大小写）。
             let suggestions = r.suggestions.into_iter().map(|s| s.word).collect();
