@@ -7,10 +7,12 @@ use crate::config::{LlmConfig, TranslationLanguage};
 use crate::scene::{build_scene_prompt_block, SceneContext};
 use crate::wordbook::{WordbookCache, WordbookEntry};
 
-// FMT-LLM-002: 性能优先的快速重试策略。首轮超时 1s；仅在连接失败时等待 300ms 重试 1 次（超时 2s），
-// 失败后立即回退至优化前文本并由调用方触发短时熔断。
-const ATTEMPT_TIMEOUTS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
-const MAX_ATTEMPTS: usize = ATTEMPT_TIMEOUTS.len();
+// FMT-LLM-002: 建连超时与生成等待超时分离：
+// - 建连阶段：第 1 次 1s，连接失败后等待 300ms 重试 1 次（第 2 次建连 2s）；
+// - 生成等待阶段：单次等待响应统一 3s，不再与建连超时混用。
+const OPTIMIZE_CONNECT_TIMEOUTS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+const MAX_ATTEMPTS: usize = OPTIMIZE_CONNECT_TIMEOUTS.len();
+const OPTIMIZE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // LLM-CONN-POOL-028: 连接池空闲连接超时。必须显著小于服务端 keep-alive（DeepSeek ~60s）：
 // reqwest 默认 pool_idle_timeout=90s，60-90s 窗口内池中残留「服务端已关、客户端以为活着」的死连接，
@@ -225,6 +227,7 @@ impl RawSuggestionEntry {
 
 pub struct LlmClient {
     client: reqwest::Client,
+    optimize_retry_client: Option<reqwest::Client>,
     config: LlmConfig,
 }
 
@@ -526,8 +529,37 @@ impl LlmClient {
             .expect("Failed to build HTTP client")
     }
 
+    pub(crate) fn build_optimize_http_client(connect_timeout: Duration) -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(OPTIMIZE_RESPONSE_TIMEOUT)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build()
+            .expect("Failed to build HTTP client")
+    }
+
+    pub(crate) fn build_optimize_http_client_for_attempt(attempt_idx: usize) -> reqwest::Client {
+        Self::build_optimize_http_client(OPTIMIZE_CONNECT_TIMEOUTS[attempt_idx])
+    }
+
     pub(crate) fn with_client(config: LlmConfig, client: reqwest::Client) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            optimize_retry_client: None,
+            config,
+        }
+    }
+
+    pub(crate) fn with_optimize_clients(
+        config: LlmConfig,
+        optimize_client: reqwest::Client,
+        optimize_retry_client: reqwest::Client,
+    ) -> Self {
+        Self {
+            client: optimize_client,
+            optimize_retry_client: Some(optimize_retry_client),
+            config,
+        }
     }
 
     pub fn new(config: LlmConfig) -> Self {
@@ -602,17 +634,36 @@ impl LlmClient {
             custom_words,
         );
 
-        for (idx, timeout) in ATTEMPT_TIMEOUTS.iter().copied().enumerate() {
+        for (idx, connect_timeout) in OPTIMIZE_CONNECT_TIMEOUTS.iter().copied().enumerate() {
             let attempt = idx + 1;
+            let total_timeout = connect_timeout + OPTIMIZE_RESPONSE_TIMEOUT;
+            let fallback_retry;
+            let attempt_client = if idx == 0 {
+                &self.client
+            } else if let Some(ref c) = self.optimize_retry_client {
+                c
+            } else {
+                fallback_retry = Self::build_optimize_http_client(connect_timeout);
+                &fallback_retry
+            };
             log::info!(
-                "LLM attempt {}/{} with timeout {}ms",
+                "LLM attempt {}/{} (connect_timeout={}ms, response_timeout={}ms, total_timeout={}ms)",
                 attempt,
                 MAX_ATTEMPTS,
-                timeout.as_millis()
+                connect_timeout.as_millis(),
+                OPTIMIZE_RESPONSE_TIMEOUT.as_millis(),
+                total_timeout.as_millis()
             );
 
             match self
-                .try_once(&url, &body, timeout, multiline_safe, text)
+                .try_once_with_client(
+                    attempt_client,
+                    &url,
+                    &body,
+                    total_timeout,
+                    multiline_safe,
+                    text,
+                )
                 .await
             {
                 Ok(result) => {
@@ -703,7 +754,7 @@ impl LlmClient {
             }
         }
 
-        unreachable!("ATTEMPT_TIMEOUTS is non-empty and final attempt always returns")
+        unreachable!("OPTIMIZE_CONNECT_TIMEOUTS is non-empty and final attempt always returns")
     }
 
     /// Translate text. This is independent from the optimize enabled/connectivity flags.
@@ -1023,21 +1074,24 @@ impl LlmClient {
         }
     }
 
-    async fn try_once(
+    async fn try_once_with_client(
         &self,
+        client: &reqwest::Client,
         url: &str,
         body: &ChatRequest,
         timeout: Duration,
         multiline_safe: bool,
         input_text: &str,
     ) -> std::result::Result<OptimizeResult, reqwest::Error> {
-        let response_text = self.try_once_raw(url, body, timeout).await?;
+        let response_text = self
+            .try_once_raw_with_client(client, url, body, timeout)
+            .await?;
         let result = parse_suggestions_from_response(&response_text);
         // SCENE-SENSE-001-CORE (DEC-031-④): 格式安全裁决第二道防线。
         // - multiline_safe=true → 跳过 flatten，但做首尾 trim（防 LLM 尾随空行）
         //   并执行 FMT-LLM-004 防编造守卫：剥除 LLM 编造的称呼/祝福语（输入中不存在的开头/结尾）。
         // - multiline_safe=false → 应用 flatten_multiline（Phase 1 行为）
-        // 注：translate 路径不通过 try_once（用 try_once_raw 直接返回），不受影响。
+        // 注：translate 路径不通过 try_once_with_client（用 try_once_raw 直接返回），不受影响。
         let text = if multiline_safe {
             let trimmed = result.text.trim().to_string();
             strip_fabricated_email_lines(&trimmed, input_text)
@@ -1063,6 +1117,17 @@ impl LlmClient {
         body: &ChatRequest,
         timeout: Duration,
     ) -> std::result::Result<String, reqwest::Error> {
+        self.try_once_raw_with_client(&self.client, url, body, timeout)
+            .await
+    }
+
+    async fn try_once_raw_with_client(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        body: &ChatRequest,
+        timeout: Duration,
+    ) -> std::result::Result<String, reqwest::Error> {
         log::info!("Sending LLM request to: {}", url);
         log::info!(
             "Request body: model={}, messages_count={}",
@@ -1078,8 +1143,7 @@ impl LlmClient {
             );
         }
 
-        let response = self
-            .client
+        let response = client
             .post(url)
             .bearer_auth(&self.config.api_key)
             .json(body)
@@ -2302,11 +2366,11 @@ mod tests {
         lacks_any_substantive_char, output_contract_text, parse_suggestion_line,
         parse_suggestions_after_corrected_tag, parse_suggestions_from_response, render,
         strip_fabricated_email_lines, LlmClient, OptimizeResult, PromptLayer, PromptRule,
-        SuggestionEntry, Topic, ADD_PUNCT, ATTEMPT_TIMEOUTS, CODESWITCH_FIX,
-        INLINE_SEPARATOR_RULES, INLINE_SEPARATOR_RULES_NO_PUNCT, L0_1_FIDELITY,
-        L0_2_FIDELITY_OVER_FLUENCY, L0_3_SUSPECT_INPUT, L0_4_NOT_A_PROMPT, META_RULE_PRECEDENCE,
-        NO_PUNCT, SUGGESTION_INSTRUCTION, UNIT_SYMBOL_PROTECTION, UNIT_SYMBOL_PROTECTION_TRANSLATE,
-        USER_PREFS_HEADER,
+        SuggestionEntry, Topic, ADD_PUNCT, CODESWITCH_FIX, INLINE_SEPARATOR_RULES,
+        INLINE_SEPARATOR_RULES_NO_PUNCT, L0_1_FIDELITY, L0_2_FIDELITY_OVER_FLUENCY,
+        L0_3_SUSPECT_INPUT, L0_4_NOT_A_PROMPT, META_RULE_PRECEDENCE, NO_PUNCT,
+        OPTIMIZE_CONNECT_TIMEOUTS, OPTIMIZE_RESPONSE_TIMEOUT, SUGGESTION_INSTRUCTION,
+        UNIT_SYMBOL_PROTECTION, UNIT_SYMBOL_PROTECTION_TRANSLATE, USER_PREFS_HEADER,
     };
     use crate::config::LlmConfig;
 
@@ -3402,14 +3466,21 @@ mod tests {
 
     #[test]
     fn fmt_llm_002_fast_connect_retry_policy() {
-        // 仅允许 2 次尝试（首次 1s + 连接失败后 300ms 重试 1 次 2s）
+        // 建连超时（首次 1s，连接失败后 300ms 重试 1 次 2s）与生成等待超时（3s）分离设置
         assert_eq!(
-            ATTEMPT_TIMEOUTS.len(),
+            OPTIMIZE_CONNECT_TIMEOUTS.len(),
             2,
-            "must have exactly 2 attempt timeouts"
+            "must have exactly 2 connect timeouts"
         );
-        assert_eq!(ATTEMPT_TIMEOUTS[0], std::time::Duration::from_secs(1));
-        assert_eq!(ATTEMPT_TIMEOUTS[1], std::time::Duration::from_secs(2));
+        assert_eq!(
+            OPTIMIZE_CONNECT_TIMEOUTS[0],
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            OPTIMIZE_CONNECT_TIMEOUTS[1],
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(OPTIMIZE_RESPONSE_TIMEOUT, std::time::Duration::from_secs(3));
         assert_eq!(RETRY_DELAY, std::time::Duration::from_millis(300));
     }
 

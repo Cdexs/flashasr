@@ -112,7 +112,9 @@ const MAX_LLM_POOL_SIZE: usize = 4;
 
 struct LlmRuntimePool {
     rt: tokio::runtime::Runtime,
-    client: reqwest::Client,
+    translate_client: reqwest::Client,
+    optimize_client: reqwest::Client,
+    optimize_retry_client: reqwest::Client,
 }
 
 struct LlmPoolGuard {
@@ -191,9 +193,16 @@ fn acquire_llm_pool() -> Option<LlmPoolGuard> {
         }
     };
     let _guard = rt.enter();
-    let client = crate::llm::LlmClient::build_http_client();
+    let translate_client = crate::llm::LlmClient::build_http_client();
+    let optimize_client = crate::llm::LlmClient::build_optimize_http_client_for_attempt(0);
+    let optimize_retry_client = crate::llm::LlmClient::build_optimize_http_client_for_attempt(1);
     Some(LlmPoolGuard {
-        inner: Some(LlmRuntimePool { rt, client }),
+        inner: Some(LlmRuntimePool {
+            rt,
+            translate_client,
+            optimize_client,
+            optimize_retry_client,
+        }),
     })
 }
 
@@ -402,7 +411,11 @@ fn llm_optimize(
     let Some(pool) = acquire_llm_pool() else {
         return Err(SKIP_LLM_FAILED);
     };
-    let client = crate::llm::LlmClient::with_client(config.llm.clone(), pool.client.clone());
+    let client = crate::llm::LlmClient::with_optimize_clients(
+        config.llm.clone(),
+        pool.optimize_client.clone(),
+        pool.optimize_retry_client.clone(),
+    );
     let script_instruction = text_normalizer::script_instruction(raw_text, o.script);
     // FLASH-P2-05：用终端带来的场景（没带 ⇒ 未知、不多行）。窗口标题不外发。
     let custom_words = (!o.vocabulary.is_empty()).then_some(o.vocabulary.as_slice());
@@ -521,7 +534,8 @@ fn llm_translate(
         return None;
     }
     let pool = acquire_llm_pool()?;
-    let client = crate::llm::LlmClient::with_client(config.llm.clone(), pool.client.clone());
+    let client =
+        crate::llm::LlmClient::with_client(config.llm.clone(), pool.translate_client.clone());
     let script_instruction = llm_translate_script_instruction(text, o);
     // FLASH-P2-05：大模型翻译同样用终端场景。
     let scene = o.scene.clone();
