@@ -65,6 +65,7 @@ pub(crate) enum PreviewRole<'a> {
     Remote {
         vad: Option<&'a VadSegmenter>,
         slices: &'a Mutex<SliceMap>,
+        speech_ms: &'a std::sync::atomic::AtomicU64,
     },
 }
 
@@ -1569,6 +1570,10 @@ pub fn transcribe_streaming_local(
         PreviewRole::Remote { slices, .. } => Some(*slices),
         PreviewRole::Local => None,
     };
+    let speech_ms_out = match &role {
+        PreviewRole::Remote { speech_ms, .. } => Some(*speech_ms),
+        PreviewRole::Local => None,
+    };
     let vad_on = session_vad.is_some();
     if log::log_enabled!(log::Level::Debug) {
         log::debug!(
@@ -2471,14 +2476,19 @@ pub fn transcribe_streaming_local(
     // STREAM-SV-463：录音结束 ⇒ 当前句按最后一个样本收尾重解，并按循环内同一口径刷新一次显示 ——
     // 尾片派发捕获的 committed_len / 流式文本由此包含句末最后几个字（paraformer 时代此处是 flush）。
     // 宏里推进的计时 / 首次标记等在函数末尾不再读取 ⇒ 仅此处豁免 unused_assignments。
+    // 远程会话启用精解且已有非空预览时，松键后跳过冗余的收尾流式重解，立刻把尾片派给精解线程启动最后一窗；
+    // 极短语音（last_display 为空）仍保留收尾预览，供精解意外为空时兜底。
+    let skip_remote_final_preview = is_remote && acc_cfg.enabled && !last_display.trim().is_empty();
     #[allow(unused_assignments)]
     let () = {
-        if speech_since_last_reset && sim_dirty {
-            sim_decode!();
+        if !skip_remote_final_preview {
+            if speech_since_last_reset && sim_dirty {
+                sim_decode!();
+            }
+            // PREVIEW-PUNCT-464：录音结束 = 最后一句说完 ⇒ 补句末标点。
+            punct_sentence_end = true;
+            refresh_preview!();
         }
-        // PREVIEW-PUNCT-464：录音结束 = 最后一句说完 ⇒ 补句末标点。
-        punct_sentence_end = true;
-        refresh_preview!();
     };
 
     // PARALLEL-ACC-298：尾片 —— 录音结束，把剩余未派发区间作为最后一片派给 accuracy。
@@ -2488,6 +2498,12 @@ pub fn transcribe_streaming_local(
     //（否则尾句未达 min_silence、不在 timeline ⇒ ranges 缺尾句）。
     if let Some(v) = session_vad {
         v.flush_speech(&mut speech_timeline);
+        if let Some(out) = speech_ms_out {
+            out.store(
+                super::speech_ms_from_ranges(&speech_timeline),
+                Ordering::Release,
+            );
+        }
     }
     if should_dispatch_tail(
         acc_cfg.enabled,
@@ -2555,7 +2571,7 @@ pub fn transcribe_streaming_local(
     // LOCALRT-FIRSTCHAR-282：最终（含标点）预览全文；供调用方以 `StreamingFinalPreview` 收尾显示。
     // （239-B 丢弃本预览文本、以 pcm 走 accuracy 2pass；此返回值只服务于收尾显示。）
     let mut final_preview = last_display.clone();
-    if !final_seg.is_empty() {
+    if !skip_remote_final_preview && !final_seg.is_empty() {
         // STREAM-SV-463：显示缓存的当前句区已是 `final_seg`（收尾重解时写入），不再重复写。
         // 收尾强制打点一次（录音结束 = 真边界，不属「句中断点」）。
         // PREVIEW-PUNCT-LIVE-438（R1）：仍然只打「精解边界之后的尾巴」—— 尾片已派发时坐标

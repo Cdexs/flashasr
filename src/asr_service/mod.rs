@@ -309,12 +309,15 @@ fn open_session(
                     &translate_at_finish,
                     |r| send(&writer, &Frame::json(Kind::Result, id, &r)),
                 );
-                // FLASH-P0-511：正常说完 ⇒ 该终端声纹落盘；被取消（含吊销踢线）⇒ 不落盘、丢掉内存那份。
-                if let Some(owner) = slot.voiceprint_owner() {
-                    let completed = !cancelled.load(Ordering::Acquire) && out.end.error.is_empty();
-                    transcription::speaker::finish_terminal_voiceprint(owner, completed);
+                let vp_owner = slot.voiceprint_owner().cloned();
+                let completed = !cancelled.load(Ordering::Acquire) && out.end.error.is_empty();
+                // 取消/吊销的声纹内存清理零磁盘 I/O，在发 End 前完成避免立刻重开竞争；
+                // 推理通道（约 73MB）先释放再回网关，保证下一段会话立即可用。
+                if !completed {
+                    if let Some(owner) = vp_owner.as_ref() {
+                        transcription::speaker::finish_terminal_voiceprint(owner, false);
+                    }
                 }
-                // 推理通道（约 73MB）先还，再回网关、记统计。
                 drop(slot);
                 drop(engines);
                 let end = &out.end;
@@ -325,12 +328,18 @@ fn open_session(
                     end.chars
                 );
                 send(&writer, &Frame::json(Kind::End, id, end));
+                // 正常说完的声纹落盘涉及磁盘 I/O，移至 task-finished 发出后再执行，避免阻塞前端关窗。
+                if completed {
+                    if let Some(owner) = vp_owner.as_ref() {
+                        transcription::speaker::finish_terminal_voiceprint(owner, true);
+                    }
+                }
                 if let Some(tx) = stats_tx {
                     if !out.text.trim().is_empty() && !params.terminal_id.is_empty() {
                         let _ = tx.send(stats::StatsOp::Final {
                             terminal: params.terminal_id.clone(),
                             text: out.text,
-                            pcm: out.pcm,
+                            speech_ms: end.speech_ms,
                         });
                     }
                 }

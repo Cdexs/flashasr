@@ -12,7 +12,7 @@
 //! - S9 逐字时间：精解时间在「虚拟时间轴」（各派发片首尾相接，含补零）⇒ 按片映射换算成录音时间；
 //!   文字处理（去口水重复 / 繁简规整）改了字 ⇒ `char_times::transfer` 搬运；补不出的标 `estimated`。
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::compose::{RemoteComposer, REMOTE_GEN};
@@ -170,6 +170,9 @@ pub(crate) fn run_remote_session(
     // S9：派发片录音位置（预览线程派发前登记，本线程换算精解时间时读）。
     let slices = Mutex::new(SliceMap::default());
     let slices_ref = &slices;
+    // 复用实时 VAD 的有效语音毫秒数（u64::MAX 表示 VAD 不可用，收尾回退整段时长，绝不二次加载重扫）。
+    let remote_speech_ms = AtomicU64::new(u64::MAX);
+    let remote_speech_ms_ref = &remote_speech_ms;
     let (preview_result, acc_result) = std::thread::scope(|scope| {
         let acc_handle = acc_cfg.enabled.then(|| {
             let cancel_acc = Arc::clone(&cancel);
@@ -238,6 +241,7 @@ pub(crate) fn run_remote_session(
                 transcription::local_stream::PreviewRole::Remote {
                     vad,
                     slices: slices_ref,
+                    speech_ms: remote_speech_ms_ref,
                 },
             );
             // 预览收尾（= 本机 `StreamingFinalPreview` + `Processing`）：只发信号，音频文本留在返回值里。
@@ -388,7 +392,8 @@ pub(crate) fn run_remote_session(
             (cleaned, t)
         }
     };
-    let text = text_normalizer::normalize_text_for_language(final_src.trim(), script);
+    // 繁简规整统一交由 text_stage::apply_final_with 执行一次（非大模型路径全规整、大模型路径只转输出繁简），避免收尾重复转换。
+    let text = final_src.trim().to_string();
     let times = if text == final_src {
         src_times
     } else {
@@ -455,9 +460,13 @@ pub(crate) fn run_remote_session(
             }
         });
     }
-    // FLASH-P2-05：有效语音时长（独立一份 VAD，不碰进程级缓存）；VAD 不可用 ⇒ 整段长度。终稿已发出，不拖终稿。
-    let speech_ms = transcription::effective_speech_ms_isolated(&pcm)
-        .unwrap_or_else(|| (pcm.len() as u64) / 16);
+    // 复用预览线程实时 VAD 已算完的有效语音时长；不再新建 VAD 模型重扫整段音频阻塞 task-finished。
+    let measured_speech_ms = remote_speech_ms.load(Ordering::Acquire);
+    let speech_ms = if measured_speech_ms != u64::MAX {
+        measured_speech_ms
+    } else {
+        (pcm.len() as u64) * 1000 / 16_000
+    };
     RemoteOutcome {
         end: EndPayload {
             error: String::new(),
@@ -466,7 +475,6 @@ pub(crate) fn run_remote_session(
             speech_ms,
         },
         text,
-        pcm,
     }
 }
 
@@ -523,11 +531,10 @@ fn whole_fallback_times(
     char_times::transfer(composer.display(), composer.display_times(), text)
 }
 
-/// 一路远程会话的结果：`end` 回网关；终稿文本与整段音频留给统计（S5）。
+/// 一路远程会话的结果：`end` 回网关（含已算好的 `speech_ms`）；终稿文本留给统计（S5）。
 pub(crate) struct RemoteOutcome {
     pub end: EndPayload,
     pub text: String,
-    pub pcm: Vec<f32>,
 }
 
 impl From<EndPayload> for RemoteOutcome {
@@ -535,7 +542,6 @@ impl From<EndPayload> for RemoteOutcome {
         Self {
             end,
             text: String::new(),
-            pcm: Vec::new(),
         }
     }
 }
