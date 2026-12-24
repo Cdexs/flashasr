@@ -157,6 +157,7 @@ pub(crate) fn run_remote_session(
         // FLASH-P0-513：开翻译时大模型一次做「优化 + 翻译」（见 `text_stage::translate`），原文不再单独过大模型。
         optimize: params.optimize && !params.translate,
         vocabulary: effective_vocab.clone(),
+        model_lang: None,
     };
     // 预览线程「设备」标识：只用于近场门的音量沿用判据，远程已关门；带上设备代码便于日志区分。
     let vad_device = format!("remote:{}", params.device_id);
@@ -321,13 +322,13 @@ pub(crate) fn run_remote_session(
             .into();
         }
     };
-    let (committed, last_window, vp_dropped_all, acc_times) = match acc_result {
-        Some(Ok((c, lw, _, _, vp, t))) => (c, lw, vp, t),
+    let (committed, last_window, vp_dropped_all, acc_times, model_lang) = match acc_result {
+        Some(Ok((c, lw, _, _, vp, t, lang))) => (c, lw, vp, t, lang),
         Some(Err(_)) => {
             log::error!("[ASR-SERVER-491] remote accuracy worker panicked");
-            (String::new(), String::new(), false, None)
+            (String::new(), String::new(), false, None, None)
         }
-        None => (String::new(), String::new(), false, None),
+        None => (String::new(), String::new(), false, None, None),
     };
     // 与本机同一收尾：滑窗终稿去口水重复（带时间戳与增强开关）⇒ 繁简规整。
     // 精解为空（失败 / 无语音）且预览有效 ⇒ 退回预览收尾文本并同样过一遍去口水。
@@ -350,7 +351,8 @@ pub(crate) fn run_remote_session(
     let dedup_ms = t_dedup.elapsed().as_secs_f64() * 1000.0;
     let pcm_secs = pcm.len() as f32 / 16000.0;
     // S9：终稿来源文字的逐字录音时间（增强档直出无 Myers diff；兜底前先短路纯口水避免误触发整段 slot.align）。
-    let (final_src, src_times) = if !joined.trim().is_empty() {
+    let from_accuracy = !joined.trim().is_empty();
+    let (final_src, src_times) = if from_accuracy {
         let t = match tracked_joined_times {
             Some(ts) => ts,
             None => {
@@ -406,6 +408,8 @@ pub(crate) fn run_remote_session(
     );
     // FLASH-P0-513：开翻译时大模型一次做「优化 + 翻译」，原文不再单独过大模型。
     opts.optimize = params.optimize && !translate;
+    // 只有终稿取自精解窗口时才传递模型语种标签；走预览兜底时置空、退回字面成分判据。
+    opts.model_lang = if from_accuracy { model_lang } else { None };
     // S10：内置节点 + 终端三项参数；要了翻译 ⇒ 另出一份译文（失败不给）。
     let mut extras = text_stage::FinalExtras::default();
     let (text, times) = text_stage::apply_final_with(&text, &times, &opts, config, &mut extras);
