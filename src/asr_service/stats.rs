@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 
-use crate::{transcription, usage_stats};
+use crate::usage_stats;
 
 pub(super) enum StatsOp {
     /// 网关连接号 `conn` 上的终端通过鉴权。
@@ -19,11 +19,11 @@ pub(super) enum StatsOp {
     Logout {
         conn: u64,
     },
-    /// 一路远程会话出了终稿：时长 = 有效语音（去静音，与「我的」页同口径）。
+    /// 一路远程会话出了终稿：时长 = 有效语音（复用会话实时 VAD 结果，不再二次重扫）。
     Final {
         terminal: String,
         text: String,
-        pcm: Vec<f32>,
+        speech_ms: u64,
     },
 }
 
@@ -94,12 +94,8 @@ fn run(rx: Receiver<StatsOp>) {
             StatsOp::Final {
                 terminal,
                 text,
-                pcm,
-            } => {
-                let speech_ms = transcription::effective_speech_ms_isolated(&pcm)
-                    .unwrap_or(pcm.len() as u64 * 1000 / 16_000);
-                usage_stats::record_terminal(conn, &terminal, speech_ms, &text)
-            }
+                speech_ms,
+            } => usage_stats::record_terminal(conn, &terminal, speech_ms, &text),
         };
         if let Err(e) = r {
             log::warn!("[ASR-SERVER-491] stats write failed: {e}");

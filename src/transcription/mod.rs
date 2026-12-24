@@ -1330,9 +1330,15 @@ pub(crate) fn effective_speech_ms(samples: &[f32]) -> Option<u64> {
 
 /// ASR-SERVER-491 S5：同 [`effective_speech_ms`] 口径（同一剪静音 VAD 配置），但现建一份自己的 VAD——
 /// 远程会话统计不碰本机进程级缓存与它的锁（本机优先）。
+#[allow(dead_code)]
 pub(crate) fn effective_speech_ms_isolated(samples: &[f32]) -> Option<u64> {
     let vad = VadSegmenter::try_new_for_local_trim(&model_dir())?;
     Some(ranges_ms(&vad.speech_ranges(samples)))
+}
+
+/// 复用实时 VAD 已经收集完成的语音区间，直接计算有效语音时长（毫秒），避免收尾二次加载 VAD 并重扫整段音频。
+pub(crate) fn speech_ms_from_ranges(ranges: &[(usize, usize)]) -> u64 {
+    ranges_ms(ranges)
 }
 
 fn ranges_ms(ranges: &[(usize, usize)]) -> u64 {
