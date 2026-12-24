@@ -7,16 +7,16 @@ use crate::config::{LlmConfig, TranslationLanguage};
 use crate::scene::{build_scene_prompt_block, SceneContext};
 use crate::wordbook::{WordbookCache, WordbookEntry};
 
-// FMT-LLM-002: 两级超时重试。首次 8s 覆盖大多数正常响应；
-// 失败后 15s 兜底长尾/高负载场景。重试间固定 250ms 退避。
-const ATTEMPT_TIMEOUTS: [Duration; 2] = [Duration::from_secs(8), Duration::from_secs(15)];
+// FMT-LLM-002: 性能优先的快速重试策略。仅在连接失败时等待 300ms 重试 1 次；
+// 单次请求超时均为 8s（不再升到 15s），失败后立即回退至优化前文本并由调用方触发短时熔断。
+const ATTEMPT_TIMEOUTS: [Duration; 2] = [Duration::from_secs(8), Duration::from_secs(8)];
 const MAX_ATTEMPTS: usize = ATTEMPT_TIMEOUTS.len();
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // LLM-CONN-POOL-028: 连接池空闲连接超时。必须显著小于服务端 keep-alive（DeepSeek ~60s）：
 // reqwest 默认 pool_idle_timeout=90s，60-90s 窗口内池中残留「服务端已关、客户端以为活着」的死连接，
 // 复用立即 0ms 失败。取 30s 留足余量，让客户端在服务端关闭前主动拆除空闲连接。
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const RETRY_DELAY: Duration = Duration::from_millis(250);
+const RETRY_DELAY: Duration = Duration::from_millis(300);
 
 // LLM-CONN-POOL-028: reqwest 的 Display 只输出最外层错误，底层 source chain 被吞，
 // 导致「连接复用死连接」这类根因在 debug.log 里不可见。此函数逐层展开完整链条。
@@ -602,20 +602,8 @@ impl LlmClient {
             custom_words,
         );
 
-        let mut last_err: Option<reqwest::Error> = None;
-
         for (idx, timeout) in ATTEMPT_TIMEOUTS.iter().copied().enumerate() {
             let attempt = idx + 1;
-            if attempt > 1 {
-                log::warn!(
-                    "LLM attempt {}/{} failed, retrying in {}ms",
-                    attempt - 1,
-                    MAX_ATTEMPTS,
-                    RETRY_DELAY.as_millis()
-                );
-                tokio::time::sleep(RETRY_DELAY).await;
-            }
-
             log::info!(
                 "LLM attempt {}/{} with timeout {}ms",
                 attempt,
@@ -685,29 +673,37 @@ impl LlmClient {
                     }
                     return Ok(result);
                 }
-                Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => {
+                Err(e) if e.is_connect() && attempt < MAX_ATTEMPTS => {
                     log::warn!(
-                        "LLM attempt {}/{} timed out or failed: {}",
+                        "LLM attempt {}/{} connect failed, retrying in {}ms: {}",
+                        attempt,
+                        MAX_ATTEMPTS,
+                        RETRY_DELAY.as_millis(),
+                        fmt_error_chain(&e)
+                    );
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+                Err(e) if e.is_connect() => {
+                    log::error!(
+                        "LLM unreachable after {} attempts, falling back to pre-optimize text: {}",
+                        MAX_ATTEMPTS,
+                        fmt_error_chain(&e)
+                    );
+                    return Err(anyhow!(e));
+                }
+                Err(e) => {
+                    log::warn!(
+                        "LLM failed without retry (attempt {}/{}), falling back to pre-optimize text: {}",
                         attempt,
                         MAX_ATTEMPTS,
                         fmt_error_chain(&e)
                     );
-                    last_err = Some(e);
-                }
-                Err(e) => {
-                    log::error!("LLM non-retryable error: {}", fmt_error_chain(&e));
                     return Err(anyhow!(e));
                 }
             }
         }
 
-        let e = last_err.unwrap();
-        log::error!(
-            "LLM unreachable after {} attempts, falling back to raw text: {}",
-            MAX_ATTEMPTS,
-            fmt_error_chain(&e)
-        );
-        Err(anyhow!(e))
+        unreachable!("ATTEMPT_TIMEOUTS is non-empty and final attempt always returns")
     }
 
     /// Translate text. This is independent from the optimize enabled/connectivity flags.
@@ -3401,19 +3397,20 @@ mod tests {
     }
 
     // ============================================================
-    // FMT-LLM-002: 两级超时重试
+    // FMT-LLM-002: 性能优先的快速连接重试
     // ============================================================
 
     #[test]
-    fn fmt_llm_002_two_attempt_timeouts() {
-        // 必须有两级超时：首 8s + 兜底 15s
+    fn fmt_llm_002_fast_connect_retry_policy() {
+        // 仅允许 2 次尝试（首次 + 连接失败后 300ms 重试 1 次），单次超时统一为 8s
         assert_eq!(
             ATTEMPT_TIMEOUTS.len(),
             2,
             "must have exactly 2 attempt timeouts"
         );
         assert_eq!(ATTEMPT_TIMEOUTS[0], std::time::Duration::from_secs(8));
-        assert_eq!(ATTEMPT_TIMEOUTS[1], std::time::Duration::from_secs(15));
+        assert_eq!(ATTEMPT_TIMEOUTS[1], std::time::Duration::from_secs(8));
+        assert_eq!(RETRY_DELAY, std::time::Duration::from_millis(300));
     }
 
     // ============================================================

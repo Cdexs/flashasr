@@ -144,9 +144,9 @@ fn llm_pool_cell() -> &'static Mutex<Vec<LlmRuntimePool>> {
     LLM_POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// 大模型连续失败（连接/超时/错误）后的短时熔断冷却窗口：冷却期内 0ms 直接回落本地结果，
-/// 到期自动放行 1 次探测；恢复后立即清零。与标点服务的 30s 冷却策略一致。
-const LLM_COOLDOWN: Duration = Duration::from_secs(30);
+/// 大模型失败（连接/超时/错误）后的短时熔断冷却窗口：冷却期内 0ms 直接回落本地结果，
+/// 到期自动放行 1 次探测；恢复后立即清零。取 3s 以兼顾主链路响应速度与后端短暂抖动后的快速恢复。
+const LLM_COOLDOWN: Duration = Duration::from_secs(3);
 
 fn llm_cooldown_cell() -> &'static Mutex<Option<std::time::Instant>> {
     static CELL: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
@@ -441,7 +441,7 @@ fn llm_optimize(
         Err(e) => {
             mark_llm_failed();
             log::warn!(
-                "[FLASH-P0-510] remote LLM optimize failed (cooldown 30s), falling back: {e}"
+                "[FLASH-P0-510] remote LLM optimize failed (cooldown 3s), falling back: {e}"
             );
             Err(SKIP_LLM_FAILED)
         }
@@ -557,7 +557,7 @@ fn llm_translate(
         Err(e) => {
             mark_llm_failed();
             log::warn!(
-                "[ASR-SERVER-491] remote LLM translate failed (cooldown 30s), trying offline: {e}"
+                "[ASR-SERVER-491] remote LLM translate failed (cooldown 3s), trying offline: {e}"
             );
             None
         }
