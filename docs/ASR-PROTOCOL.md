@@ -3,7 +3,7 @@
 > 给终端（飞音输入法、安卓 / iOS / 第三方程序）照着对接的契约。只描述线上能看到的行为，不依赖本仓库任何源码。
 > 本文与前台程序 `flashasr`（`src/front/`）逐条对应；两者不一致时以程序行为为准，并回来改本文。
 > 参考实现：`tools/asr-client/feiyin_asr_client.py`（Python，可直接跑通全流程，见 §9）。
-> 文档版本：**v1.6.0**（协议版本：`v1`；服务版本：`0.1.0`；最后更新：2026-12-24；变更历史见 [§10](#10-版本与修改历史)）。
+> 文档版本：**v1.7.0**（协议版本：`v1`；服务版本：`0.1.0`；最后更新：2026-12-24；变更历史见 [§10](#10-版本与修改历史)）。
 >
 > **完整接入文档见 `docs/API.md`**（含各语言示例）；本文与 API.md 不一致时**以 API.md 为准**。
 
@@ -163,7 +163,7 @@ Authorization: Bearer <key>
 | `parameters.format` | | `pcm` | 一期**只收** `pcm`（大小写不限），其它 ⇒ `UnsupportedFormat` |
 | `parameters.sample_rate` | | `16000` | 一期**只收** 16000，其它 ⇒ `UnsupportedFormat` |
 | `parameters.inverse_text_normalization_enabled` | | `true` | 数字规整（「三点五公斤」⇒「3.5公斤」）；支持多点/锚定单点版本号（如 `1.1.4`、`0.9.8`、`v2.0`、`版本1.4`）并在指示/列举/序数/程度短语（「这一点那一点」「这一条那一条」「这一些那一些」「还有一点」「有一点」等）内保留并还原汉字「一」 |
-| `parameters.punctuation_prediction_enabled` | | `true` | 补标点；`false` ⇒ 预览、终稿、译文**全部去标点** |
+| `parameters.punctuation_prediction_enabled` | | `true` | 标点开关：`true` 时中文主导保留精解原生标点（无有效标点仍兜底补打），英/日/韩剥光重打；`false` ⇒ 预览、终稿、译文**全部去标点** |
 | `parameters.translation_enabled` | | `false` | 终稿另给一份译文（§5.3）。方向按内容自动：含汉字 ⇒ 译成英文，否则译成中文；`translation_target_languages` 忽略。**翻译引擎跟输出优化开关**：开了输出优化 ⇒ 大模型一次完成「优化 + 翻译」（此时原文不再单独优化）；没开 ⇒ 服务端离线翻译模型 |
 | `parameters.vocabulary` | | 无 | 额外热词（字符串数组或 `{词: 权重}`）。识别时服务端会自动读取该 `user_id` 存储在服务端的词库（用户词条 + 系统词条，按命中频次排序），并与这里附加的词去重合并注入精解与大模型 |
 | `parameters.feiyin.user_id` | ✅ | — | §1.4，1～12 位字母开头+字母数字。不合规 ⇒ `InvalidUserId` 并断开；同一连接已鉴权后可省略 |
@@ -391,10 +391,11 @@ Opus 音频、断线续传、`heartbeat` 保活包、手机走 LiveKit（WebRTC�
 
 - **协议版本**：`v1`（仅不兼容改动升级）
 - **服务版本**：`0.1.0`
-- **文档版本**：`v1.6.0`（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清）
+- **文档版本**：`v1.7.0`（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清）
 
 | 文档版本 | 日期 | 变更摘要 | 关联提交 / PR |
 | --- | --- | --- | --- |
+| `v1.7.0` | 2026-12-24 | `punctuation_prediction_enabled: true` 按语种分流：中文主导（`汉字数 ≥ 英文词数` + 精解模型语种标签）保留精解原生标点并跳过 CT-Transformer；英/日/韩继续剥光重打；同步 PR #13 松键收尾提速（复用 VAD 时间线统计 `speech_ms` 等） | `9cb388b`（PR #13）、`feat/zh-native-punct-lang-gate` |
 | `v1.6.0` | 2026-12-24 | 同步 `main` 实际行为：`enhanced_disfluency: true` 新增中/日/韩/英四语种叠词/拟态保护词表并启用未保护单字 2 连叠折叠；ITN 支持多点/锚定单点版本号与语义「一」保留/还原；大模型启用 `3s` 快速熔断与建连（`1s`/`2s`）/生成等待（`3s`）超时分离及 `300ms` 连接失败单次重试 | `b77c5b8`、`6e841ab`、`3dcc4fd`、`4268613`（PR #9～#12） |
 | `v1.5.0` | 2026-12-23 | `run-task` 新增可选 `parameters.feiyin.enhanced_disfluency`（默认 `false`），启用 A+B 增强结巴/口水/重复词管线；参考客户端新增 `--enhanced-disfluency`；引入文档版本号与修改历史 | `ad416b9`（PR #4） |
 | `v1.4.0` | 2026-12-21 | 对齐 `API.md` 与本文配对、词库、声纹及错误码说明 | `93594c1` |

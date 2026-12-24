@@ -44,6 +44,9 @@ pub(crate) struct TextOpts {
     pub scene: crate::scene::SceneContext,
     /// USER-DIM：当前用户生效词表（用于 LLM 输出优化注入 `<wordbook>`）。
     pub vocabulary: Vec<String>,
+    /// 精解窗口主导语种标签（`zh`/`en`/`ja`/`ko`，来自 Qwen3-ASR 1.7B `<asr_text>` 前缀）；
+    /// 走预览兜底或无前缀时为 `None`，此时仅按字面成分判定是否保留中文原生标点。
+    pub model_lang: Option<String>,
 }
 
 /// FLASH-P2-05：终稿处理的附带产物（随终稿回给终端）。
@@ -304,8 +307,20 @@ pub(crate) fn apply_final_with(
     config: &AppConfig,
     extras: &mut FinalExtras,
 ) -> (String, Times) {
-    // FLASH-P0-508（DEC-112）：开标点 ⇒ 先剥光，交下游标点模型整段按语义重打（同本机 `strip_punctuation_node`）。
-    let cur = if o.punctuation {
+    // FLASH-P0-508（DEC-112 按语种分流）：Qwen3-ASR 1.7B 在日/韩输入时不吐标点，非中文主导仍先剥光再重打；
+    // 中文主导（汉字数 ≥ 英文词数，结合模型语种标签）直接保留精解原生标点，下游 `punctuate` 遇有效标点自动跳过
+    // CT-Transformer（若原生输出无有效标点，仍会兜底补打）。
+    let keep_native_punct = o.punctuation
+        && punctuation::is_chinese_dominant_for_native_punct(text, o.model_lang.as_deref());
+    if o.punctuation && log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[PUNCT-LANG] keep_native={} model_lang={:?} chars={}",
+            keep_native_punct,
+            o.model_lang.as_deref(),
+            text.chars().count()
+        );
+    }
+    let cur = if o.punctuation && !keep_native_punct {
         step(text.to_string(), times.to_vec(), |t| {
             punctuation::strip_effective_punctuation(t)
         })
@@ -662,6 +677,7 @@ mod tests {
             optimize: false,
             scene: crate::scene::SceneContext::unknown(),
             vocabulary: Vec::new(),
+            model_lang: None,
         }
     }
 
@@ -743,24 +759,64 @@ mod tests {
         assert_aligned(&p, &pt);
     }
 
-    /// FLASH-P0-508（DEC-112）：开标点 ⇒ 终稿先剥光已有标点、再交标点模型整段重打
-    ///（同本机 `strip_punctuation_node`）。不叠加 `。。`；结果 == 「剥光 ⇒ 补标点」手工串联。
+    /// DEC-112（按语种分流）：中文主导开标点 ⇒ 保留 1.7B 原生标点、不剥光、不重打；
+    /// 非中文主导（英文 / 日文 / 韩文 / 纯汉字日文标签）开标点 ⇒ 仍先剥光再重打。
     #[test]
-    fn final_strips_then_repunctuates_like_local() {
-        let text = "今天天气很好，我们出去玩吧。";
-        let t = times_for(text);
-        let (f, ft) = apply_final(text, &t, &opts(true, true), &cfg());
-        let stripped = punctuation::strip_effective_punctuation(text);
-        assert!(
-            !punctuation::has_effective_punctuation(&stripped),
-            "前提：剥光"
-        );
-        let o = opts(true, true);
-        let expected =
-            punctuation::apply_l2_postprocess(&punctuate(&o.model_dir, &stripped), true, false).0;
-        assert_eq!(f, expected);
+    fn final_keeps_chinese_native_punct_and_strips_other_langs() {
+        let zh = "今天天气很好，我们出去玩吧。";
+        let (f, ft) = apply_final(zh, &times_for(zh), &opts(true, true), &cfg());
+        assert_eq!(f, zh, "中文主导应原样保留精解原生标点");
         assert!(!f.contains("。。") && !f.contains("，。"), "{f:?}");
         assert_aligned(&f, &ft);
+
+        // 中文夹少量英文（汉字 7 >= 英文词 2）⇒ 仍保留原生标点。
+        let zh_en = "我今天用 Docker 和 Kubernetes 部署。";
+        let (f_zh_en, ft_zh_en) = apply_final(zh_en, &times_for(zh_en), &opts(true, true), &cfg());
+        assert_eq!(f_zh_en, zh_en);
+        assert_aligned(&f_zh_en, &ft_zh_en);
+
+        // 中文夹少量日文假名：带 zh 标签 ⇒ 保留原生标点；无标签 ⇒ 仍按日文剥光重打。
+        let zh_ja = "我刚才说的ありがとう是什么意思？";
+        let mut o_zh = opts(true, true);
+        o_zh.model_lang = Some("zh".to_string());
+        let (f_keep, ft_keep) = apply_final(zh_ja, &times_for(zh_ja), &o_zh, &cfg());
+        assert_eq!(f_keep, zh_ja);
+        assert_aligned(&f_keep, &ft_keep);
+
+        let o_none = opts(true, true);
+        let stripped_zh_ja = punctuation::strip_effective_punctuation(zh_ja);
+        let expected_zh_ja = punctuation::apply_l2_postprocess(
+            &punctuate(&o_none.model_dir, &stripped_zh_ja),
+            true,
+            false,
+        )
+        .0;
+        let (f_strip, ft_strip) = apply_final(zh_ja, &times_for(zh_ja), &o_none, &cfg());
+        assert_eq!(f_strip, expected_zh_ja);
+        assert_aligned(&f_strip, &ft_strip);
+
+        // 英文主导 / 日文（含纯汉字日文带 ja 标签）⇒ 仍先剥光再重打。
+        for (text, lang) in [
+            ("Hello, world. How are you?", Some("en")),
+            ("Let's deploy the 飞书 bot tomorrow.", Some("zh")),
+            ("東京駅。", Some("ja")),
+            ("東京駅で会議に参加します。", Some("ja")),
+            ("조금만 생각을。", Some("ko")),
+        ] {
+            let mut o = opts(true, true);
+            o.model_lang = lang.map(str::to_string);
+            let stripped = punctuation::strip_effective_punctuation(text);
+            assert!(
+                !punctuation::has_effective_punctuation(&stripped),
+                "前提：剥光 {text:?}"
+            );
+            let expected =
+                punctuation::apply_l2_postprocess(&punctuate(&o.model_dir, &stripped), true, false)
+                    .0;
+            let (f, ft) = apply_final(text, &times_for(text), &o, &cfg());
+            assert_eq!(f, expected, "text={text:?} lang={lang:?}");
+            assert_aligned(&f, &ft);
+        }
     }
 
     /// FLASH-P0-508：`strip_trailing` ⇒ 去句末标点（同本机快捷方式开关）；不影响句中标点。
@@ -772,14 +828,13 @@ mod tests {
         // 标点关 ⇒ 全剥（strip_trailing 无从生效，与本机 L2 同）。
         let (f, _) = apply_final(text, &times_for(text), &o, &cfg());
         assert!(!punctuation::has_effective_punctuation(&f), "{f:?}");
-        // 标点开：L2 与本机同参 ⇒ 结果 == apply_l2_postprocess(_, true, true)。
+        // 标点开：中文保留句中原生标点，L2 去句末标点。
         let mut o = opts(true, true);
         o.strip_trailing = true;
         let (f, ft) = apply_final(text, &times_for(text), &o, &cfg());
-        let stripped = punctuation::strip_effective_punctuation(text);
-        let expected =
-            punctuation::apply_l2_postprocess(&punctuate(&o.model_dir, &stripped), true, true).0;
+        let expected = punctuation::apply_l2_postprocess(text, true, true).0;
         assert_eq!(f, expected);
+        assert_eq!(f, "今天天气很好，我们出去玩吧");
         assert_aligned(&f, &ft);
     }
 
@@ -994,9 +1049,11 @@ mod tests {
     fn s10_final_matches_manual_node_chain() {
         use crate::transcription::char_times::transfer as ct_transfer;
 
-        // FLASH-P0-508：本机本地实时同序（剥光 ⇒ 同音 ⇒ 数字规整 ⇒ 繁简 ⇒ 单位补丁 ⇒ 补标点 ⇒ L2）。
+        // FLASH-P0-508（DEC-112 按语种分流）：非中文主导先剥光，中文主导保留精解原生标点，其余顺序不变。
         fn manual_final(text: &str, o: &TextOpts) -> String {
-            let t0 = if o.punctuation {
+            let keep_native = o.punctuation
+                && punctuation::is_chinese_dominant_for_native_punct(text, o.model_lang.as_deref());
+            let t0 = if o.punctuation && !keep_native {
                 punctuation::strip_effective_punctuation(text)
             } else {
                 text.to_string()
