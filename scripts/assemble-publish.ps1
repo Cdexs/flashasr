@@ -39,7 +39,7 @@ $runtime = @(
     "ggml-base.dll", "ggml.dll", "llama.dll", "mtmd.dll", "ggml-vulkan.dll", "libomp.dll",
     "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"
 )
-$rules = @("itn-rules.toml", "homophone-rules.toml", "scene-rules.toml", "wordbook-rules.toml")
+$rules = @("itn-rules.toml", "homophone-rules.toml", "disfluency-rules.toml", "scene-rules.toml", "wordbook-rules.toml")
 
 $missing = @()
 foreach ($p in $programs) { if (-not (Test-Path (Join-Path $Root $p.From))) { $missing += $p.From } }

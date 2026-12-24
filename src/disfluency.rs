@@ -7,7 +7,8 @@
 //! - `DisfluencyMode::Enhanced`（由协议参数 `parameters.feiyin.enhanced_disfluency` 控制）覆盖：
 //!   1. 句前、句中（逗号后/双侧隔离/纯犹豫音）、句尾纯犹豫语气词（严格保护 `啊/吧/呀/呢/啦/嘛/额外/余额` 等实义词）；
 //!   2. 记录被摘犹豫词的桥接位置（`filler_before`）与 `CharTime` 停顿/拖音信号，解决夹杂口水词的重复断裂；
-//!   3. 分层结巴折叠：保护 AA/ABB/ABAB 正常叠词、应答与数字；**无停顿单字 2 连叠一律不折叠**（保护 `金灿灿`/`傻兮兮` 等词）；
+//!   3. 分层结巴折叠：加载中/日/韩/英叠词与拟声拟态保护词表（strong 恒保护 / weak 无停顿无桥接保护），
+//!      对未受保护的单字 2 连叠与 ≥3 连叠执行折叠；
 //!   4. 增强整段重复与「说一半重说」（支持桥接/停顿前缀及中文同音末字拼音前缀）；
 //!   5. 清理折叠后残留的多余逗号、句首/句尾孤立逗号与多余空格。
 //!
@@ -18,6 +19,9 @@
 //! - `clean_disfluencies_with_times` 直接输出内部 `deleted` 掩码保留的精确 `CharTime`，绕过外部 Myers diff。
 
 use pinyin::ToPinyin;
+
+#[path = "disfluency/lexicon.rs"]
+mod lexicon;
 
 use crate::text_normalizer::strip_fillers_conservative;
 use crate::transcription::char_times::CharTime;
@@ -104,15 +108,17 @@ pub(crate) fn clean_disfluencies_with_times(
     }
 }
 
-/// 迭代最多 4 轮至不动点，确保规则组合后幂等且无残留分隔符；复用 `units` 与 `deleted` 缓冲。
+/// 迭代最多 4 轮至不动点，确保规则组合后幂等且无残留分隔符；复用 `units`、`deleted` 与 `strong_mask` 缓冲。
 fn clean_enhanced_tracked(
     text: &str,
     times: Option<&[Option<CharTime>]>,
     cfg: &DisfluencyConfig,
     return_times: bool,
 ) -> (String, Option<Vec<Option<CharTime>>>) {
+    let lex = lexicon::lexicon();
     let mut state = TrackedText::new(text, times);
     let mut deleted: Vec<bool> = vec![false; state.chars.len()];
+    let mut strong_mask: Vec<bool> = vec![false; state.chars.len()];
     let mut units: Vec<Unit> = Vec::with_capacity(state.chars.len());
     let mut units_valid = false;
     let mut ever_changed = false;
@@ -127,15 +133,17 @@ fn clean_enhanced_tracked(
 
         if !units_valid {
             build_units_into(&state, &mut units);
+            lex.mark_strong_char_mask(&state.chars, &mut strong_mask);
             units_valid = true;
         }
-        if pass_collapse_stutters(&mut state, &units, &mut deleted, cfg) {
+        if pass_collapse_stutters(&mut state, &units, &strong_mask, lex, &mut deleted, cfg) {
             changed = true;
             units_valid = false;
         }
 
         if !units_valid {
             build_units_into(&state, &mut units);
+            lex.mark_strong_char_mask(&state.chars, &mut strong_mask);
             units_valid = true;
         }
         if pass_collapse_long_repeats(&mut state, &units, &mut deleted, cfg) {
@@ -304,39 +312,6 @@ const FILLER_KO: &[&str] = &["어", "음", "에", "아"];
 #[inline]
 fn is_zh_trailing_with_sep(tok: &str) -> bool {
     matches!(tok, "呃啊" | "嗯哼" | "呃" | "嗯" | "额" | "唔")
-}
-
-/// 高置信单字结巴表（仅在 ≥3 连，或 2 连且有停顿/拖音/逗号/口水词桥接时折叠；无停顿 2 连绝不折叠）。
-#[inline]
-fn is_single_stutter_zh(c: char) -> bool {
-    matches!(
-        c,
-        '我' | '你'
-            | '他'
-            | '她'
-            | '它'
-            | '这'
-            | '那'
-            | '就'
-            | '也'
-            | '都'
-            | '在'
-            | '去'
-            | '要'
-            | '想'
-            | '把'
-            | '被'
-            | '给'
-            | '会'
-            | '能'
-            | '先'
-            | '再'
-            | '又'
-            | '很'
-            | '太'
-            | '不'
-            | '没'
-    )
 }
 
 /// 受保护的单字重复（拟声、笑声、应答、语气词、亲属称谓、常用 AA 叠词），≥3 连亦不折。
@@ -521,8 +496,8 @@ fn eq_ascii_slice_ci(chars: &[char], start: usize, end: usize, lit: &str) -> boo
 #[inline]
 fn is_repeat_en_unconditional(chars: &[char], start: usize, end: usize) -> bool {
     const LIST: &[&str] = &[
-        "i", "the", "a", "an", "and", "so", "but", "like", "you", "we", "it", "to", "in", "of",
-        "on", "is", "are", "was", "for", "with", "my", "our", "they", "he", "she", "this",
+        "i", "the", "a", "an", "and", "but", "like", "you", "we", "it", "to", "in", "of", "on",
+        "is", "are", "was", "for", "with", "my", "our", "they", "he", "she", "this",
     ];
     match end - start {
         1 => eq_ascii_slice_ci(chars, start, end, "i") || eq_ascii_slice_ci(chars, start, end, "a"),
@@ -531,14 +506,6 @@ fn is_repeat_en_unconditional(chars: &[char], start: usize, end: usize) -> bool 
             .any(|&w| eq_ascii_slice_ci(chars, start, end, w)),
         _ => false,
     }
-}
-
-#[inline]
-fn is_protected_en_double(chars: &[char], start: usize, end: usize) -> bool {
-    matches!(end - start, 3 | 4)
-        && (eq_ascii_slice_ci(chars, start, end, "had")
-            || eq_ascii_slice_ci(chars, start, end, "that")
-            || eq_ascii_slice_ci(chars, start, end, "very"))
 }
 
 #[inline]
@@ -569,6 +536,12 @@ fn is_cjk_char(c: char) -> bool {
 #[inline]
 fn is_han_char(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+#[inline]
+fn is_kana_letter(c: char) -> bool {
+    // 排除中点 '・'(0x30FB) 与长音符 'ー'(0x30FC)，避免把日文省略/拖音误折
+    matches!(c as u32, 0x3041..=0x3096 | 0x30A1..=0x30FA)
 }
 
 #[inline]
@@ -1217,12 +1190,14 @@ fn has_internal_sentence_end(units: &[Unit], start: usize, end_excl: usize) -> b
 }
 
 // ============================================================
-// Pass 3：分层结巴折叠（严格遵守「无停顿单字 2 连叠不折叠」）
+// Pass 3：分层结巴折叠（中/日/韩/英词表保护 + 未保护单字 2 连叠折叠）
 // ============================================================
 
 fn pass_collapse_stutters(
     state: &mut TrackedText,
     units: &[Unit],
+    strong_mask: &[bool],
+    lex: &lexicon::CompiledLexicon,
     deleted: &mut Vec<bool>,
     cfg: &DisfluencyConfig,
 ) -> bool {
@@ -1237,44 +1212,63 @@ fn pass_collapse_stutters(
 
     while i < m {
         let u = &units[i];
-        // A) 非 CJK 词（英文 / 韩文）重复
+        // A) 非 CJK 词（英文 / 韩文）重复（先懒判相邻相等，避免对非重复词查词表）
         if !u.is_cjk() {
             let is_en = u.kind == UnitKind::Ascii
                 && chars[u.start..u.end]
                     .iter()
                     .all(|c| c.is_ascii_alphabetic());
             let is_ko = u.kind == UnitKind::Hangul;
-            if is_en || is_ko {
-                let is_protected = is_en && is_protected_en_double(chars, u.start, u.end);
-                let unconditional = if is_en {
-                    is_repeat_en_unconditional(chars, u.start, u.end)
-                } else {
-                    is_repeat_ko_unconditional(chars, u.start, u.end)
-                };
-                let mut cnt = 1usize;
-                let mut last = i;
-                while last + 1 < m {
-                    let next = &units[last + 1];
-                    if next.crossed_sentence_end || !unit_eq(chars, next, u) {
-                        break;
+            if (is_en || is_ko) && i + 1 < m {
+                let next0 = &units[i + 1];
+                if !next0.crossed_sentence_end && unit_eq(chars, next0, u) {
+                    if is_en && lex.is_en_double_strong(chars, u.start, u.end) {
+                        i += 1;
+                        continue;
                     }
-                    let evidence = next.crossed_filler
-                        || state.any_filler_between(units[last].end, next.start + 1)
-                        || has_pause_or_prolong(state, &units[last], next, cfg);
-                    if !is_protected && (unconditional || evidence) {
-                        cnt += 1;
-                        last += 1;
+                    if is_ko
+                        && ((strong_mask[u.start] && strong_mask[next0.start])
+                            || lex.is_ko_strong_pair(chars, u.start, u.end, next0.start, next0.end))
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    let is_en_weak = is_en && lex.is_en_double_weak(chars, u.start, u.end);
+                    let unconditional = if is_en {
+                        !is_en_weak && is_repeat_en_unconditional(chars, u.start, u.end)
                     } else {
-                        break;
+                        is_repeat_ko_unconditional(chars, u.start, u.end)
+                    };
+                    let mut cnt = 1usize;
+                    let mut last = i;
+                    while last + 1 < m {
+                        let next = &units[last + 1];
+                        if next.crossed_sentence_end || !unit_eq(chars, next, u) {
+                            break;
+                        }
+                        let has_filler = next.crossed_filler
+                            || state.any_filler_between(units[last].end, next.start + 1);
+                        let has_pause = has_pause_or_prolong(state, &units[last], next, cfg);
+                        let allowed = if is_en_weak {
+                            next.sep_has_comma || has_filler || has_pause
+                        } else {
+                            unconditional || has_filler || has_pause
+                        };
+                        if allowed {
+                            cnt += 1;
+                            last += 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
-                if cnt >= 2 {
-                    for d in &mut deleted[u.end..units[last].end] {
-                        *d = true;
+                    if cnt >= 2 {
+                        for d in &mut deleted[u.end..units[last].end] {
+                            *d = true;
+                        }
+                        any_del = true;
+                        i = last + 1;
+                        continue;
                     }
-                    any_del = true;
-                    i = last + 1;
-                    continue;
                 }
             }
             i += 1;
@@ -1305,8 +1299,14 @@ fn pass_collapse_stutters(
             if is_periodic_units(chars, &units[i..i + p]) {
                 continue;
             }
+            // 日/中强保护拟声拟态或固有叠词（如 キラキラ / ドキドキ）：恒不折叠
+            if units[i..i + 2 * p].iter().all(|uu| strong_mask[uu.start]) {
+                continue;
+            }
             let unconditional = is_repeat_cjk_unconditional(chars, u.start, p);
-            let protected_abab = is_protected_abab_zh(chars, u.start, p);
+            let adjacent_ab = p == 2 && units[i + 1].start == u.start + 1;
+            let protected_abab = is_protected_abab_zh(chars, u.start, p)
+                || (adjacent_ab && lex.is_zh_abab_weak(chars, u.start, 2));
 
             let next_head = &units[i + p];
             let prev_tail = &units[i + p - 1];
@@ -1347,13 +1347,11 @@ fn pass_collapse_stutters(
             continue;
         }
 
-        // C) 中文单字结巴：
-        //    - 受保护单字绝不折叠；
-        //    - 非保护单字连续 ≥3 次：折叠为 1 个；
-        //    - **无停顿单字 2 连叠一律不折叠**（保护 `金灿灿`/`傻兮兮` 等词）；
-        //    - 仅当命中 `is_single_stutter_zh` 且（停顿/拖音 或 桥接 或 逗号）时折叠 2 连叠。
+        // C) 中文/日文单字结巴：
+        //    - 受保护单字、数字或命中 strong_mask（如 金灿灿/慢吞吞/おお/いい/ここ）绝不折叠；
+        //    - 其余单字连续 ≥2 次（含无停顿 2 连叠）折叠为 1 个。
         let ch = match u.kind {
-            UnitKind::Cjk(c) if is_han_char(c) => c,
+            UnitKind::Cjk(c) if is_han_char(c) || is_kana_letter(c) => c,
             _ => {
                 i += 1;
                 continue;
@@ -1373,28 +1371,17 @@ fn pass_collapse_stutters(
             cnt += 1;
             last += 1;
         }
-        if cnt >= 3 {
+        if cnt >= 2 {
+            if strong_mask[u.start] && strong_mask[units[i + 1].start] {
+                i += 1;
+                continue;
+            }
             for d in &mut deleted[u.end..units[last].end] {
                 *d = true;
             }
             any_del = true;
             i = last + 1;
             continue;
-        }
-        if cnt == 2 && is_single_stutter_zh(ch) {
-            let next = &units[i + 1];
-            let has_filler_bridge =
-                next.crossed_filler || state.any_filler_between(u.end, next.start + 1);
-            let has_pause = has_pause_or_prolong(state, u, next, cfg);
-            let has_comma = next.sep_has_comma;
-            if has_filler_bridge || has_pause || has_comma {
-                for d in &mut deleted[u.end..next.end] {
-                    *d = true;
-                }
-                any_del = true;
-                i += 2;
-                continue;
-            }
         }
         i += 1;
     }
@@ -1779,7 +1766,7 @@ mod tests {
     }
 
     #[test]
-    fn respects_no_pause_single_char_double_repeat_rule() {
+    fn folds_unprotected_double_repeats_and_protects_reduplication_lexicon() {
         for s in [
             "金灿灿",
             "傻兮兮",
@@ -1791,12 +1778,12 @@ mod tests {
             "看看",
             "想想",
             "试试",
-            "我我觉得可以",
-            "那那个方案",
-            "这这个东西",
         ] {
-            assert_eq!(enhanced(s), s, "must NOT fold no-pause 2-repeat: {s}");
+            assert_eq!(enhanced(s), s, "must protect reduplication: {s}");
         }
+        assert_eq!(enhanced("我我觉得可以"), "我觉得可以");
+        assert_eq!(enhanced("那那个方案"), "那个方案");
+        assert_eq!(enhanced("这这个东西"), "这个东西");
     }
 
     #[test]
@@ -1812,16 +1799,114 @@ mod tests {
     }
 
     #[test]
-    fn folds_single_double_repeat_only_with_pause_or_bridge() {
+    fn folds_single_double_repeat_and_keeps_strong_lexicon_under_mild_pause() {
         let text = "我我想去";
         let times = [ct(0.0, 0.1), ct(0.36, 0.46), ct(0.46, 0.56), ct(0.56, 0.66)];
         assert_eq!(enhanced_timed(text, &times), "我想去");
 
         let fast = [ct(0.0, 0.1), ct(0.14, 0.24), ct(0.24, 0.34), ct(0.34, 0.44)];
-        assert_eq!(enhanced_timed(text, &fast), "我我想去");
+        assert_eq!(enhanced_timed(text, &fast), "我想去");
+
+        let abb = "金灿灿";
+        let abb_paused = [ct(0.0, 0.1), ct(0.12, 0.22), ct(0.45, 0.55)];
+        assert_eq!(enhanced_timed(abb, &abb_paused), "金灿灿");
 
         assert_eq!(enhanced("我，呃，我觉得可以"), "我觉得可以");
         assert_eq!(enhanced("我，我想去"), "我想去");
+    }
+
+    #[test]
+    fn pr_c_four_language_lexicon_and_double_fold() {
+        // 中文：未保护 2 连叠折叠，词表内 ABB/AABB/AAB/AA/ABAB 保护
+        assert_eq!(enhanced("他他不想来"), "他不想来");
+        assert_eq!(enhanced("去去公司"), "去公司");
+        assert_eq!(enhanced("在在家里"), "在家里");
+        assert_eq!(enhanced("我我金灿灿的"), "我金灿灿的");
+        assert_eq!(enhanced("金金灿灿"), "金灿灿");
+        for s in [
+            "高高兴兴",
+            "毛茸茸",
+            "亮晶晶",
+            "缓缓",
+            "渐渐",
+            "偷偷",
+            "悄悄",
+            "某某",
+        ] {
+            assert_eq!(enhanced(s), s, "must protect ZH strong: {s}");
+        }
+
+        // 日文：拟声拟态与正常拼写长音保护
+        for s in [
+            "キラキラ",
+            "ドキドキ",
+            "わくわく",
+            "いい",
+            "ここ",
+            "おおきい",
+            "ええ",
+        ] {
+            assert_eq!(enhanced(s), s, "must protect JA strong: {s}");
+        }
+        assert_eq!(enhanced("そその案"), "その案");
+        assert_eq!(enhanced("ててすと"), "てすと");
+        assert_eq!(enhanced("あーっ"), "あーっ");
+
+        // 韩文：固有拟声拟态保护（连写与空格拆分均保护）
+        for s in [
+            "반짝반짝",
+            "두근두근",
+            "멍멍",
+            "반짝 반짝",
+            "두근 두근",
+            "멍 멍",
+        ] {
+            assert_eq!(enhanced(s), s, "must protect KO strong: {s}");
+        }
+        assert_eq!(enhanced("그 그거"), "그 그거");
+        assert_eq!(enhanced("그 그 거"), "그 거");
+
+        // 英文：strong 恒保护；weak 无停顿/逗号/桥接保护，有则折叠；无条件口吃词折叠
+        assert_eq!(enhanced("I had had enough"), "I had had enough");
+        assert_eq!(
+            enhanced("the thing that that man said"),
+            "the thing that that man said"
+        );
+        assert_eq!(enhanced("bye bye"), "bye bye");
+        assert_eq!(enhanced("it's so so"), "it's so so");
+        assert_eq!(enhanced("so, um, so we went"), "so we went");
+        assert_eq!(enhanced("very very good"), "very very good");
+        let en_paused = "very very good";
+        let mut en_times: Vec<Option<CharTime>> = en_paused
+            .chars()
+            .enumerate()
+            .map(|(i, _)| ct(i as f32 * 0.05, i as f32 * 0.05 + 0.04))
+            .collect();
+        // 在第二个 "very"（下标 5）前制造 >180ms 停顿
+        for (idx, t) in en_times.iter_mut().enumerate().skip(5) {
+            let base = 0.50 + (idx - 5) as f32 * 0.05;
+            *t = ct(base, base + 0.04);
+        }
+        assert_eq!(enhanced_timed(en_paused, &en_times), "very good");
+        assert_eq!(enhanced("I I think"), "I think");
+        assert_eq!(enhanced("the the book"), "the book");
+
+        // 幂等性与直出时间戳不变量
+        let sample = "我我金灿灿的，キラキラ，bye bye，so, um, so we went";
+        let once = enhanced(sample);
+        assert_eq!(enhanced(&once), once);
+        let orig: Vec<Option<CharTime>> = sample
+            .chars()
+            .enumerate()
+            .map(|(i, _)| ct(i as f32 * 0.1, i as f32 * 0.1 + 0.08))
+            .collect();
+        let (out, ts) = clean_disfluencies_with_times(
+            sample,
+            Some(&orig),
+            &DisfluencyConfig::from_enabled(true),
+        );
+        assert_eq!(out, once);
+        assert_eq!(ts.as_ref().map(|v| v.len()), Some(once.chars().count()));
     }
 
     #[test]

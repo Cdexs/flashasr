@@ -1636,9 +1636,9 @@ fn build_format_instruction_block(_multiline_safe: bool) -> &'static str {
     \nF2. Self-Correction: When the speaker corrects themselves \
     (e.g., \"周三开会……不对，周四\" → \"周四开会\"), keep the final corrected version \
     and drop the retracted fragment. Clean up immediate or filler-bridged stutters \
-    and phonetic truncated restarts (e.g., \"我我我\" → \"我\", \"然后，呃，然后\" → \"然后\", \
+    and phonetic truncated restarts (e.g., \"我我\" → \"我\", \"我我我\" → \"我\", \"然后，呃，然后\" → \"然后\", \
     \"你们的支，你们的知识\" → \"你们的知识\"), while preserving valid reduplications \
-    like 金灿灿/傻兮兮/看看/研究研究/对对对."
+    and mimetics (e.g., 金灿灿/傻兮兮/看看/研究研究/对对对/キラキラ/ドキドキ/반짝반짝/두근두근/bye bye/had had)."
 }
 
 // ============================================================
