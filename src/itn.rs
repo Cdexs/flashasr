@@ -6,11 +6,17 @@
 //! 核心流程：扫描文本 → 识别中文数字段 → 判定语境（单位/日期/序数/百分比/分数/小数）→
 //!   决定是否转换 → 保护白名单优先 → 输出转换结果。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde::Deserialize;
 use zhconv::{zhconv, Variant};
+
+#[path = "itn/semantic.rs"]
+mod semantic;
+#[path = "itn/version.rs"]
+mod version;
 
 /// 内置默认规则文件
 const BUILTIN_RULES: &str = include_str!("../itn-rules.toml");
@@ -32,6 +38,9 @@ struct Rules {
     /// ITN-ENUM-496：列举结构。外置旧版规则表没有这一节 ⇒ `None` ⇒ 编译时取内置表的这一节（不静默失效）。
     #[serde(default)]
     enumeration: Option<Enumeration>,
+    /// PR-B：声明式语义保留与 `1`→`一` 还原框架。外置旧版规则表缺本节 ⇒ 自动回落内置表。
+    #[serde(default)]
+    semantic_frames: Option<semantic::SemanticFrames>,
     #[serde(default)]
     percentage: Percentage,
     #[serde(default)]
@@ -229,17 +238,23 @@ struct CompiledRules {
     /// ITN-ENUM-496：列举结构前缀 / 量词（最长匹配）。
     enum_prefixes: Vec<Vec<char>>,
     enum_counters: Vec<Vec<char>>,
+    /// PR-B：统一声明式语义保留与 `1`→`一` 还原框架。
+    semantic_frames: semantic::CompiledSemanticFrames,
     percentage_prefix: String,
     fraction_pattern: String,
     idiom_set: HashSet<String>,
+    idiom_buckets: HashMap<char, Vec<Vec<char>>>,
     proper_noun_set: HashSet<String>,
+    proper_noun_buckets: HashMap<char, Vec<Vec<char>>>,
     function_word_set: HashSet<String>,
+    function_word_buckets: HashMap<char, Vec<Vec<char>>>,
     classifier_set: HashSet<String>,
     convert_single_digit_with_classifier: bool,
     below_zero_style: String,
     large_amount_keep_wan_yi: bool,
     /// ITN-SMART-002: 含数字的历史/文化/民俗词汇保护集
     historical_set: HashSet<String>,
+    historical_buckets: HashMap<char, Vec<Vec<char>>>,
     /// ITN-COLLISION-TYPEA-002: 单位前缀碰撞保护词，按首字分桶
     /// 桶内按字符数降序排列（保证确定性最长匹配）
     unit_collision_map: HashMap<char, Vec<String>>,
@@ -257,6 +272,37 @@ struct CompiledRules {
     serial_suffix_set: HashSet<String>,
     /// ITN-SHIFEN-323：程度副词组（十分/万分/百般/万般）；右邻条件在 `check_protection`。
     degree_adverb_set: HashSet<String>,
+    degree_adverb_buckets: HashMap<char, Vec<Vec<char>>>,
+}
+
+fn build_char_buckets(set: &HashSet<String>) -> HashMap<char, Vec<Vec<char>>> {
+    let mut map: HashMap<char, Vec<Vec<char>>> = HashMap::new();
+    for s in set {
+        let chars: Vec<char> = s.chars().collect();
+        if let Some(&first) = chars.first() {
+            map.entry(first).or_default().push(chars);
+        }
+    }
+    for bucket in map.values_mut() {
+        bucket.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    }
+    map
+}
+
+#[inline]
+fn longest_bucket_match(
+    chars: &[char],
+    start: usize,
+    buckets: &HashMap<char, Vec<Vec<char>>>,
+) -> Option<usize> {
+    let first = *chars.get(start)?;
+    let bucket = buckets.get(&first)?;
+    for w in bucket {
+        if chars.get(start..start + w.len()) == Some(w.as_slice()) {
+            return Some(w.len());
+        }
+    }
+    None
 }
 
 /// V091-ITN-HANT-SYSTEMIC-221-FIX (DEADRULE)：规则表 key 的**加载期归一**。
@@ -408,6 +454,12 @@ impl CompiledRules {
                 .and_then(|b| b.enumeration)
                 .unwrap_or_default()
         });
+        let raw_semantic_frames = r.semantic_frames.clone().unwrap_or_else(|| {
+            toml::from_str::<Rules>(BUILTIN_RULES)
+                .ok()
+                .and_then(|b| b.semantic_frames)
+                .unwrap_or_default()
+        });
         let mut chars_of = |ws: &[String]| -> Vec<Vec<char>> {
             ws.iter()
                 .map(|w| rep.norm(w).chars().collect::<Vec<char>>())
@@ -416,16 +468,23 @@ impl CompiledRules {
         };
         let enum_prefixes = chars_of(&enumeration.prefixes);
         let enum_counters = chars_of(&enumeration.counters);
+        let semantic_frames =
+            semantic::CompiledSemanticFrames::from_config(&raw_semantic_frames, |w| rep.norm(w));
         let percentage_prefix = rep.norm(&r.percentage.prefix);
         let fraction_pattern = rep.norm(&r.fraction.pattern);
 
         let idiom_set = rep.set(&r.protect.idioms.words);
+        let idiom_buckets = build_char_buckets(&idiom_set);
         let proper_noun_set = rep.set(&r.protect.proper_nouns.words);
+        let proper_noun_buckets = build_char_buckets(&proper_noun_set);
         let function_word_set = rep.set(&r.protect.function_words.words);
+        let function_word_buckets = build_char_buckets(&function_word_set);
         let classifier_set = rep.set(&r.protect.classifiers.words);
         let historical_set = rep.set(&r.protect.historical.words);
+        let historical_buckets = build_char_buckets(&historical_set);
         let serial_suffix_set = rep.set(&r.protect.serial_suffixes.words);
         let degree_adverb_set = rep.set(&r.protect.degree_adverbs.words);
+        let degree_adverb_buckets = build_char_buckets(&degree_adverb_set);
 
         // 单位前缀碰撞保护词：按**归一后**首字分桶（桶内按字符数降序 = 最长匹配优先）
         let unit_collision_map = {
@@ -502,22 +561,28 @@ impl CompiledRules {
             ordinal_prefix,
             enum_prefixes,
             enum_counters,
+            semantic_frames,
             percentage_prefix,
             fraction_pattern,
             idiom_set,
+            idiom_buckets,
             proper_noun_set,
+            proper_noun_buckets,
             function_word_set,
+            function_word_buckets,
             classifier_set,
             convert_single_digit_with_classifier: r.switches.convert_single_digit_with_classifier,
             below_zero_style: r.switches.below_zero_style,
             large_amount_keep_wan_yi: r.switches.large_amount_keep_wan_yi,
             historical_set,
+            historical_buckets,
             unit_collision_map,
             unit_symbol_rules,
             unit_hierarchy,
             decimalizable_units,
             serial_suffix_set,
             degree_adverb_set,
+            degree_adverb_buckets,
         };
         rep.finish_and_log();
         compiled
@@ -2127,13 +2192,32 @@ fn check_chain_consistency(chars: &[char], start: usize, r: &CompiledRules) -> b
 /// 防御：万一未来规则表变更导致某字多字/零字，取首字或原字兜底，保证「每字必得一字」不漂移
 /// （配套 `debug_assert` 报错）。
 fn hant_to_hans_char(c: char) -> char {
-    let converted = zhconv(&c.to_string(), Variant::ZhHans);
+    if c.is_ascii()
+        || !matches!(
+            c as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF
+        )
+    {
+        return c;
+    }
+    thread_local! {
+        static CACHE: RefCell<HashMap<char, char>> = RefCell::new(HashMap::with_capacity(512));
+    }
+    if let Some(mapped) = CACHE.with(|cache| cache.borrow().get(&c).copied()) {
+        return mapped;
+    }
+    let mut buf = [0u8; 4];
+    let s = c.encode_utf8(&mut buf);
+    let converted = zhconv(s, Variant::ZhHans);
     let mut it = converted.chars();
     let first = it.next().unwrap_or(c);
     debug_assert!(
         it.next().is_none(),
         "221 前提被打破：ZhHans 单字映射产出了多字"
     );
+    CACHE.with(|cache| {
+        cache.borrow_mut().insert(c, first);
+    });
     first
 }
 
@@ -2148,38 +2232,36 @@ fn normalize_with_rules(text: &str, r: &CompiledRules) -> String {
         shadow.len(),
         "221 前提：影子串与原串必须 1:1（否则索引对齐失效）"
     );
-    let mut result = String::new();
+    let mut result = String::with_capacity(text.len());
     let mut i = 0;
 
     while i < shadow.len() {
-        // 检查保护白名单（最长匹配优先）——在甲型文法之前。
-        // 理由：保护词表（如「五一」）应优先于甲型文法，避免「五一点半」被甲型
-        // 误转为「51:30」。移除的甲型词条（八点半等）不再命中保护，自然落入甲型。
+        // 1) 保护白名单（最长匹配优先）——在版本、语义框与甲型文法之前。
         if let Some(skip) = check_protection(&shadow, i, r) {
-            // 输出受保护的原文（🔴 原串）
             for ch in &orig[i..i + skip] {
                 result.push(*ch);
             }
             i += skip;
             continue;
         }
-        // ITN-FIX-YIKE-216 (V091)：指示代词 + 单字「一」的虚指「一」不进入任何数字文法。
-        // 🔴 位置必须在甲型之前：`那一年半` 会被甲型半模式（`try_parse_remainder_suffix`）
-        // 抢先吃成 `那1.5年`，只在 decide_conversion 里挡，管不到甲/乙/丙三条路径。
-        // 判据、边界与「刻意选择」说明见 is_demonstrative_yi 注释。
-        // 🔴 221：判据走影子串 ⇒ 条件② 的 `這`/`麼` 分支变为冗余双保险（刻意保留，见其 doc）。
-        if is_demonstrative_yi(&shadow, i, r) {
-            result.push(orig[i]);
-            i += 1;
-            continue;
-        }
-        // ITN-ENUM-496：列举结构 `<前缀><数字>[个]<列举量词>` ⇒ 数字保持汉字（「第一条」「这两方面」
-        // 「另一方面」）；模型给的阿拉伯数字（「第1点」）还原成汉字。词表在 itn-rules.toml `[enumeration]`。
-        // 位置在甲型 / 序数之前：否则「第一点」被序数分支吃成「第1点」、「这两点」被时间吃成「这2点」。
-        if let Some((out, consumed)) = match_enumeration(&shadow, &orig, i, r) {
+        // 2) PR-B：统一声明式语义保留与 `1`→`一` 还原框架（取代散落的指示代词闸门 + 列举结构补丁）。
+        //    位置必须在甲型之前，且早于普通小数/单字路径；内部遇到多点版本号（如 `这一点一点四`）主动让位。
+        if let Some((out, consumed)) = semantic::match_semantic_keep(&shadow, &orig, i, r) {
             result.push_str(&out);
             i += consumed;
             continue;
+        }
+        // 3) PR-B：多点数字 / 版本号整段识别（如 `1.1.4`、`0.9.8`、`一点一点四`、`v二点零`、`1点1点4`）。
+        //    避免被单小数点解析截断成 `1.1点四` 或被时间后缀「点」撕裂。
+        if shadow[i].is_ascii_digit()
+            || is_cn_num_char(shadow[i])
+            || matches!(shadow[i], '零' | '〇')
+        {
+            if let Some((ver, consumed)) = version::try_match_version(&shadow, i, r) {
+                result.push_str(&ver);
+                i += consumed;
+                continue;
+            }
         }
         // ITN-V2-003 (P3 甲型文法)：余数后缀（半/刻）匹配。
         if is_cn_num_char(shadow[i]) || shadow[i] == '零' || shadow[i] == '〇' {
@@ -2428,7 +2510,7 @@ fn normalize_with_rules(text: &str, r: &CompiledRules) -> String {
 /// - `-10摄氏度` → minus 风格 `-10℃` / text 风格 `-10℃`（负号已是阿拉伯形式，保留）
 /// - `零下10摄氏度` → minus 风格 `-10℃` / text 风格 `零下10℃`
 fn normalize_unit_symbols(text: &str, r: &CompiledRules) -> String {
-    if r.unit_symbol_rules.is_empty() {
+    if r.unit_symbol_rules.is_empty() || !text.bytes().any(|b| b.is_ascii_digit()) {
         return text.to_string();
     }
     let orig: Vec<char> = text.chars().collect();
@@ -2909,48 +2991,14 @@ fn match_enumeration(
     Some((out, at - i))
 }
 
-/// 检查保护白名单，返回匹配长度（0=未匹配）
+/// 检查保护白名单，返回匹配长度（`None`=未匹配）。
+/// PR-B：全部分组按首字分桶、桶内降序最长匹配，彻底消除逐字拼剩余全文字符串与全表线性扫描。
 fn check_protection(chars: &[char], start: usize, r: &CompiledRules) -> Option<usize> {
-    let rest: String = chars[start..].iter().collect();
-
-    // 成语——ITN-V2-003：改确定性最长匹配（一致性收口，五个 set 统一语义）。
-    // 盘点 45 条 0 前缀重叠，max() 与 find_map 今天结果相同，零风险；
-    // 改动消除「靠注释传递纪律」的脆弱性（1877 行注释「无前缀冲突」已被 002 证伪）。
-    let matched_idiom = r
-        .idiom_set
-        .iter()
-        .filter(|idiom| rest.starts_with(idiom.as_str()))
-        .map(|idiom| idiom.chars().count())
-        .max();
-    if let Some(skip) = matched_idiom {
+    if let Some(skip) = longest_bucket_match(chars, start, &r.idiom_buckets) {
         return Some(skip);
     }
 
-    // 专有名词——ITN-V2-002：改确定性最长匹配（HashSet 迭代顺序不确定，find_map
-    // 会导致 `十一月` 在 `十一` 与 `十一月` 之间随机命中，输出不确定）。
-    // 盘点出 4 组前缀重叠：五一⊂五一广场、十一⊂{十一国庆,十一月,十一边形}。
-    // max() 与遍历顺序无关 → 确定性；3 字条目 `十一月` 胜出 → 非纯数字词 →
-    // 不触发①右邻否决 → 保护生效 → 稳定输出 `十一月`（白名单作者原意）。
-    let matched_noun = r
-        .proper_noun_set
-        .iter()
-        .filter(|noun| rest.starts_with(noun.as_str()))
-        .map(|noun| noun.chars().count())
-        .max();
-
-    // ITN-V2-001 (R2 缺陷A ①右邻否决)：仅对含进位单位的纯数字词撤销保护。
-    // 保护词若全由中文数字字符组成（如「十一」「五一」「八一」）且紧邻右侧是
-    // 单位/date_suffix，则撤销保护——避免「十一块」前半被保护、后半照转的撕裂。
-    // ③ 块级匹配已在主循环先行拦截「数字+单位+数字+单位」复合块；此处兜底
-    // 处理未形成复合块的单段「保护数字+单位」（如「十一块」后无更多数字）。
-    //
-    // ⚠️ 逐位串兜底（主控约束）：`五一`/`七一`/`八一` 等纯逐位串（无进位单位十/百/
-    // 千/万/亿）不撤销——它们在节日语境是名称而非数字（`五一点半`≠`51点半`）。
-    // 仅当词含进位单位（`十一`/`十五`/`二十五`）才撤销，此时 `parse_cn_number`
-    // 按进位组合解析（`十一`→`11`），非逐位串，语义安全。
-    // 兜底：撤销后主循环走 parse_cn_number，若 decide_conversion 返回 false
-    // 则字符原样输出，保护语义自然回退。
-    if let Some(skip) = matched_noun {
+    if let Some(skip) = longest_bucket_match(chars, start, &r.proper_noun_buckets) {
         let word: String = chars[start..start + skip].iter().collect();
         let after = start + skip;
         if is_pure_cn_digit_word(&word) && word.chars().any(is_cn_unit_char) && after < chars.len()
@@ -2963,73 +3011,33 @@ fn check_protection(chars: &[char], start: usize, r: &CompiledRules) -> Option<u
         return Some(skip);
     }
 
-    // ITN-SMART-002: 历史/文化/民俗词汇（"五代十国"等）
-    // ITN-V2-002：改确定性最长匹配。盘点出 4 组前缀重叠：
-    // 五代⊂五代十国、三十六计⊂三十六计走为上计、四海⊂四海八荒、三省⊂三省吾身。
-    let matched_hist = r
-        .historical_set
-        .iter()
-        .filter(|hist| rest.starts_with(hist.as_str()))
-        .map(|hist| hist.chars().count())
-        .max();
-    if let Some(skip) = matched_hist {
+    if let Some(skip) = longest_bucket_match(chars, start, &r.historical_buckets) {
         return Some(skip);
     }
 
-    // 虚词"一"的搭配
-    // ITN-V2-002：改确定性最长匹配。盘点出 1 组前缀重叠：一下⊂一下子。
-    let matched_fw = r
-        .function_word_set
-        .iter()
-        .filter(|fw| rest.starts_with(fw.as_str()))
-        .map(|fw| fw.chars().count())
-        .max();
-    if let Some(skip) = matched_fw {
+    if let Some(skip) = longest_bucket_match(chars, start, &r.function_word_buckets) {
         return Some(skip);
     }
 
-    // ITN-SHIFEN-323：「十分/万分/百般/万般」右邻消歧（程度副词 vs 数词读法）。
-    //
-    // 背景：裸词入保护表会被**前缀匹配**吃掉更长词（十分钟/十分之一），故本条是**带右邻条件
-    // 的保护**，词放 toml（protect.degree_adverbs）、条件写在此处（遵守 DEC-038：词表不承载语法族）。
-    //
-    // 🔴 三条「数词读法」判据，**各自判在哪个串上已写死**（勿混，主控曾在此拦截过一版）：
-    //   ① 判在【词尾】：`chars[start+1..]`（"分/般"起）以 **≥2 字单位**起首 → 分钟/分贝
-    //   ② 判在【整词右邻】：`chars[start+skip..]` 以单位起首 → 十分米（米∈length）
-    //   ③ 判在【整词右邻】：`chars[start+skip..]` 以「之」起首 → 十分之一（分数通道紧随其后）
-    //
-    // 三者任一成立 ⇒ 不保护，落回数字/分数路径；否则保护（保持汉字）。
-    //
-    // 🔴 句末裸「十分」取向：**保持汉字**。依据：句末「十分」作程度副词本就不成句
-    // （「这个人十分。」不通），本应判数词（他考了十分→10分）；但本次报障是**过度转换**，
-    // 且「十分」表程度是高频义项 ⇒ 保守方向优先，**知情地把这句留成汉字**，非漏判。
-    // 若端测反馈「考了十分」需转数字，再单独评估（改动仅在本块条件）。
-    let matched_degree = r
-        .degree_adverb_set
-        .iter()
-        .filter(|w| rest.starts_with(w.as_str()))
-        .map(|w| w.chars().count())
-        .max();
-    if let Some(skip) = matched_degree {
-        let tail: String = chars[start + 1..].iter().collect(); // ① 词尾（第二字起）
-        let after_word: String = chars[start + skip..].iter().collect(); // ②③ 整词右邻
-        let number_reading = r.is_unit_multichar(&tail)       // ①
-            || r.is_unit(&after_word)                          // ②
-            || after_word.starts_with('之'); // ③
+    if let Some(skip) = longest_bucket_match(chars, start, &r.degree_adverb_buckets) {
+        let tail: String = chars[start + 1..].iter().collect();
+        let after_word: String = chars[start + skip..].iter().collect();
+        let number_reading =
+            r.is_unit_multichar(&tail) || r.is_unit(&after_word) || after_word.starts_with('之');
         if !number_reading {
             return Some(skip);
         }
     }
 
-    // ITN-COLLISION-TYPEA-002: 单位前缀碰撞保护（机器派生词表，优先级低于上方人工分组）
+    // ITN-COLLISION-TYPEA-002: 单位前缀碰撞保护（桶内已按长度降序）
     if let Some(bucket) = r.unit_collision_map.get(&chars[start]) {
         let remaining = chars.len() - start;
         for w in bucket {
             let n = w.chars().count();
             if n > remaining {
-                continue; // 桶内已按长度降序，可直接跳过更长的
+                continue;
             }
-            if rest.starts_with(w.as_str()) {
+            if chars[start..start + n].iter().copied().eq(w.chars()) {
                 return Some(n);
             }
         }
@@ -5574,8 +5582,9 @@ words = ["个", "件", "位", "名", "次", "只", "条", "张", "份", "台", "
     ///    - 若判定为缺口需修 → 本断言须随修复改为 `这1:15` / `这1:45`。
     #[test]
     fn itn_v091_216_l_quarter_mode_undeclared_boundary() {
-        assert_eq!(normalize_test("这一点一刻"), "这一点1刻");
-        assert_eq!(normalize_test("这一点三刻"), "这一点3刻");
+        // PR-B 整段语义保留已消除 `这一点1刻` / `这一点3刻` 的半转换撕裂。
+        assert_eq!(normalize_test("这一点一刻"), "这一点一刻");
+        assert_eq!(normalize_test("这一点三刻"), "这一点三刻");
     }
 
     /// m 组：闸门位于 check_protection 之后的副作用锁（差集：coder-2 无此面）。
@@ -6289,5 +6298,103 @@ prefix = \"第\"
         );
         assert!(r.enum_counters.iter().any(|w| w.as_slice() == ['方', '面']));
         assert!(r.enum_prefixes.iter().any(|w| w.as_slice() == ['第']));
+    }
+}
+
+/// PR-B：多点版本号 + 声明式语义保留与 `1`→`一` 还原 + 幂等护栏。
+#[cfg(test)]
+mod pr_b_tests {
+    use super::normalize_numbers as n;
+
+    #[test]
+    fn multi_dot_and_anchored_version_numbers() {
+        let cases = [
+            ("一点一点四", "1.1.4"),
+            ("零点九点八", "0.9.8"),
+            ("一点一点四点五", "1.1.4.5"),
+            ("十一点二点三", "11.2.3"),
+            ("二点零点一", "2.0.1"),
+            ("十点十二点三", "10.12.3"),
+            ("1点1点4", "1.1.4"),
+            ("0.9点8", "0.9.8"),
+            ("1.1.4", "1.1.4"),
+            ("0.9.8", "0.9.8"),
+            ("v0.7.2", "v0.7.2"),
+            ("v二点零", "v2.0"),
+            ("V一点五", "V1.5"),
+            ("版本一点四", "版本1.4"),
+            ("版本号二点零点三", "版本号2.0.3"),
+            ("一点四版本", "1.4版本"),
+            ("零点九版", "0.9版"),
+            ("升级到一点一点四。", "升级到1.1.4。"),
+            ("这一点一点四", "这1.1.4"),
+            ("下午一点", "下午1点"),
+            ("一点半", "1:30"),
+            ("一点十五分", "1:15"),
+            ("三点一刻", "3:15"),
+            ("快一点钟", "快一点钟"), // unit_collisions 已有「一点钟」
+            ("快三点钟", "快三点钟"), // unit_collisions 已有「三点钟」
+            ("快一点半", "快1:30"),
+            ("快一点二十", "快1点20"),
+        ];
+        for (inp, exp) in cases {
+            let got = n(inp);
+            assert_eq!(got, exp, "input={inp:?}");
+            assert_eq!(n(&got), got, "not idempotent for {inp:?} -> {got:?}");
+        }
+    }
+
+    #[test]
+    fn semantic_frames_preserve_and_restore_yi() {
+        let cases = [
+            ("这一点那一点", "这一点那一点"),
+            ("这一条那一条", "这一条那一条"),
+            ("这一些那一些", "这一些那一些"),
+            ("这1点那1点", "这一点那一点"),
+            ("这1条那1条", "这一条那一条"),
+            ("这1些那1些", "这一些那一些"),
+            ("这 1 点", "这一点"),
+            ("这 1 条", "这一条"),
+            ("这 1 些", "这一些"),
+            ("还有一点", "还有一点"),
+            ("另外一点", "另外一点"),
+            ("有一点冷", "有一点冷"),
+            ("差一点迟到", "差一点迟到"),
+            ("好一点了", "好一点了"),
+            ("快一点走", "快一点走"),
+            ("慢一点说", "慢一点说"),
+            ("有1点冷", "有一点冷"),
+            ("差1点迟到", "差一点迟到"),
+            ("还有1点", "还有一点"),
+            ("另外1点", "另外一点"),
+            ("这一页", "这一页"),
+            ("这一章", "这一章"),
+            ("这一节", "这一节"),
+            ("这一款", "这一款"),
+            ("这一层", "这一层"),
+            ("这一点一刻", "这一点一刻"),
+            ("这一点三刻", "这一点三刻"),
+            ("这一点我同意", "这一点我同意"),
+            // 反向护栏：真计数与度量衡仍正常转换
+            ("那两年", "那2年"),
+            ("那十年", "那10年"),
+            ("第三十五章第八名", "第35章第8名"),
+            ("第1章", "第1章"),
+            ("这一块八", "这1.8元"),
+            ("那一百年", "那100年"),
+            ("这一吨半", "这1.5吨"),
+        ];
+        for (inp, exp) in cases {
+            let got = n(inp);
+            assert_eq!(got, exp, "input={inp:?}");
+            assert_eq!(n(&got), got, "not idempotent for {inp:?} -> {got:?}");
+        }
+    }
+
+    #[test]
+    fn old_rules_file_without_semantic_frames_falls_back_to_builtin() {
+        let r = super::compile_rules_from_content("[ordinal]\nprefix = \"第\"\n");
+        let out = super::normalize_with_rules("这1些和还有1点以及1点1点4", &r);
+        assert_eq!(out, "这一些和还有一点以及1.1.4");
     }
 }
