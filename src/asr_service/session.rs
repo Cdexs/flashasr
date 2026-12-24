@@ -21,7 +21,7 @@ use super::text_stage::{self, TextOpts};
 use crate::config::{AppConfig, ChineseScript};
 use crate::transcription::char_times::{self, CharTime, SliceMap, TsSource};
 use crate::transcription::{self, AccEngine, RemoteEngines};
-use crate::{apply_authoritative_filler_dedup_with, localrt_session, text_normalizer};
+use crate::{apply_authoritative_filler_dedup_with_times, localrt_session, text_normalizer};
 use crate::{AccInput, PipelineEvent};
 
 /// 会话结束错误码（见 [`EndPayload::error`]）。
@@ -325,7 +325,9 @@ pub(crate) fn run_remote_session(
         }
         None => (String::new(), String::new(), false, None),
     };
-    // 与本机同一收尾：滑窗终稿去口水重复（带时间戳与增强开关）⇒ 繁简规整。精解为空（失败 / 无语音）⇒ 退回预览收尾文本并同样过一遍去口水。
+    // 与本机同一收尾：滑窗终稿去口水重复（带时间戳与增强开关）⇒ 繁简规整。
+    // 精解为空（失败 / 无语音）且预览有效 ⇒ 退回预览收尾文本并同样过一遍去口水。
+    let t_final_start = std::time::Instant::now();
     let raw_joined = format!("{committed}{last_window}");
     let raw_n = raw_joined.chars().count();
     let mut mapped_acc_times = acc_times.filter(|t| t.len() == raw_n);
@@ -335,35 +337,63 @@ pub(crate) fn run_remote_session(
             .unwrap_or_else(|e| e.into_inner())
             .map_times(t);
     }
-    let joined = apply_authoritative_filler_dedup_with(
+    let t_dedup = std::time::Instant::now();
+    let (joined, tracked_joined_times) = apply_authoritative_filler_dedup_with_times(
         &raw_joined,
         mapped_acc_times.as_deref(),
         params.enhanced_disfluency,
     );
+    let dedup_ms = t_dedup.elapsed().as_secs_f64() * 1000.0;
     let pcm_secs = pcm.len() as f32 / 16000.0;
-    // S9：终稿来源文字的逐字录音时间（精解 = 换算 + 去口水搬运；整段兜底 = T4 + 去口水搬运）。
+    // S9：终稿来源文字的逐字录音时间（增强档直出无 Myers diff；兜底前先短路纯口水避免误触发整段 slot.align）。
     let (final_src, src_times) = if !joined.trim().is_empty() {
-        let t = mapped_acc_times.unwrap_or_else(|| vec![None; raw_n]);
-        let t = char_times::transfer(&raw_joined, &t, &joined);
+        let t = match tracked_joined_times {
+            Some(ts) => ts,
+            None => {
+                let raw_t = mapped_acc_times.unwrap_or_else(|| vec![None; raw_n]);
+                if joined == raw_joined {
+                    raw_t
+                } else {
+                    char_times::transfer(&raw_joined, &raw_t, &joined)
+                }
+            }
+        };
         (joined, t)
-    } else if vp_dropped_all {
+    } else if vp_dropped_all || !raw_joined.trim().is_empty() {
+        // 声纹全剔或精解本身有文字但被去重清为纯口水 ⇒ 直接返回空，绝不回落预览或触发整段强制对齐。
         (String::new(), Vec::new())
     } else {
-        let raw_t = whole_fallback_times(slot, &pcm, &preview_text, &composer, params.word_times);
-        let cleaned = apply_authoritative_filler_dedup_with(
+        // 精解真为空：先做无时间预清理，若本就是纯口水/无效文本则短路，避免白跑一次整段 slot.align。
+        let preview_pre = apply_authoritative_filler_dedup_with_times(
             &preview_text,
-            Some(&raw_t),
+            None,
             params.enhanced_disfluency,
-        );
-        let t = if cleaned == preview_text {
-            raw_t
+        )
+        .0;
+        if preview_pre.trim().is_empty() || !text_normalizer::is_effective_text(&preview_pre) {
+            (String::new(), Vec::new())
         } else {
-            char_times::transfer(&preview_text, &raw_t, &cleaned)
-        };
-        (cleaned, t)
+            let raw_t =
+                whole_fallback_times(slot, &pcm, &preview_text, &composer, params.word_times);
+            let (cleaned, tracked_prev_times) = apply_authoritative_filler_dedup_with_times(
+                &preview_text,
+                Some(&raw_t),
+                params.enhanced_disfluency,
+            );
+            let t = match tracked_prev_times {
+                Some(ts) => ts,
+                None if cleaned == preview_text => raw_t,
+                None => char_times::transfer(&preview_text, &raw_t, &cleaned),
+            };
+            (cleaned, t)
+        }
     };
     let text = text_normalizer::normalize_text_for_language(final_src.trim(), script);
-    let times = char_times::transfer(&final_src, &src_times, &text);
+    let times = if text == final_src {
+        src_times
+    } else {
+        char_times::transfer(&final_src, &src_times, &text)
+    };
     // FLASH-P3-B：翻不翻以说完时为准（翻译热键可在录音中途按下）；音频通道已关，终端在关之前就写好了。
     let translate = effective_translate(
         params.translate,
@@ -381,6 +411,19 @@ pub(crate) fn run_remote_session(
     };
     let chars = text.chars().filter(|c| !c.is_whitespace()).count();
     let hits = wordbook_hits(&effective_vocab, &text);
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[PERF-DISF] enhanced={} word_times={} optimize={} translate={} raw_chars={} final_chars={} dedup_ms={:.3} final_ms={:.1}",
+            params.enhanced_disfluency,
+            params.word_times,
+            params.optimize,
+            translate,
+            raw_n,
+            chars,
+            dedup_ms,
+            t_final_start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     emit(ResultPayload {
         is_final: true,
         text: text.clone(),
@@ -450,7 +493,18 @@ fn whole_fallback_times(
     word_times: bool,
 ) -> Vec<Option<CharTime>> {
     if word_times && !text.trim().is_empty() && pcm.len() as f32 / 16000.0 <= WHOLE_ALIGN_MAX_SECS {
-        if let Some(o) = slot.align(pcm, text) {
+        let t_align = std::time::Instant::now();
+        let aligned = slot.align(pcm, text);
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!(
+                "[PERF-ALIGN] whole_fallback ok={} chars={} secs={:.2} ms={:.1}",
+                aligned.is_some(),
+                text.chars().count(),
+                pcm.len() as f32 / 16000.0,
+                t_align.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        if let Some(o) = aligned {
             if o.char_times.len() == text.chars().count() {
                 return o
                     .char_times
