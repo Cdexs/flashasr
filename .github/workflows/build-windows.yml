@@ -68,12 +68,18 @@ jobs:
             . -> target
             src-tauri -> src-tauri/target
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 22 and npm 11.16.0
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: ui/package-lock.json
+
+      - name: Pin npm version to match ui/package.json packageManager
+        run: |
+          npm install -g npm@11.16.0
+          if ($LASTEXITCODE -ne 0) { throw "npm install -g npm@11.16.0 failed ($LASTEXITCODE)" }
+          npm --version
 
       - name: Ensure LLVM/libclang is available (for bindgen)
         run: |
@@ -109,7 +115,9 @@ jobs:
         working-directory: ui
         run: |
           npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed ($LASTEXITCODE)" }
           npm run build
+          if ($LASTEXITCODE -ne 0) { throw "npm run build failed ($LASTEXITCODE)" }
 
       - name: Run basic tests (optional)
         if: inputs.run_tests
@@ -117,19 +125,23 @@ jobs:
           Push-Location ui
           try {
             npm test
+            if ($LASTEXITCODE -ne 0) { throw "npm test failed ($LASTEXITCODE)" }
           } finally {
             Pop-Location
           }
           python -m unittest discover -s tools/asr-client -v
+          if ($LASTEXITCODE -ne 0) { throw "python unit tests failed ($LASTEXITCODE)" }
 
       - name: Build flashasr and flashasr-engine (release)
         run: |
           cargo build --release --bins
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release --bins failed ($LASTEXITCODE)" }
 
       - name: Build flashasr-ui (Tauri release, custom-protocol)
         working-directory: src-tauri
         run: |
           cargo build --release --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { throw "cargo build (src-tauri) failed ($LASTEXITCODE)" }
 
       - name: Stage runtime DLLs into vendor/runtime
         run: |
