@@ -112,7 +112,9 @@ const MAX_LLM_POOL_SIZE: usize = 4;
 
 struct LlmRuntimePool {
     rt: tokio::runtime::Runtime,
-    client: reqwest::Client,
+    translate_client: reqwest::Client,
+    optimize_client: reqwest::Client,
+    optimize_retry_client: reqwest::Client,
 }
 
 struct LlmPoolGuard {
@@ -144,9 +146,9 @@ fn llm_pool_cell() -> &'static Mutex<Vec<LlmRuntimePool>> {
     LLM_POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// 大模型连续失败（连接/超时/错误）后的短时熔断冷却窗口：冷却期内 0ms 直接回落本地结果，
-/// 到期自动放行 1 次探测；恢复后立即清零。与标点服务的 30s 冷却策略一致。
-const LLM_COOLDOWN: Duration = Duration::from_secs(30);
+/// 大模型失败（连接/超时/错误）后的短时熔断冷却窗口：冷却期内 0ms 直接回落本地结果，
+/// 到期自动放行 1 次探测；恢复后立即清零。取 3s 以兼顾主链路响应速度与后端短暂抖动后的快速恢复。
+const LLM_COOLDOWN: Duration = Duration::from_secs(3);
 
 fn llm_cooldown_cell() -> &'static Mutex<Option<std::time::Instant>> {
     static CELL: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
@@ -191,9 +193,16 @@ fn acquire_llm_pool() -> Option<LlmPoolGuard> {
         }
     };
     let _guard = rt.enter();
-    let client = crate::llm::LlmClient::build_http_client();
+    let translate_client = crate::llm::LlmClient::build_http_client();
+    let optimize_client = crate::llm::LlmClient::build_optimize_http_client_for_attempt(0);
+    let optimize_retry_client = crate::llm::LlmClient::build_optimize_http_client_for_attempt(1);
     Some(LlmPoolGuard {
-        inner: Some(LlmRuntimePool { rt, client }),
+        inner: Some(LlmRuntimePool {
+            rt,
+            translate_client,
+            optimize_client,
+            optimize_retry_client,
+        }),
     })
 }
 
@@ -402,7 +411,11 @@ fn llm_optimize(
     let Some(pool) = acquire_llm_pool() else {
         return Err(SKIP_LLM_FAILED);
     };
-    let client = crate::llm::LlmClient::with_client(config.llm.clone(), pool.client.clone());
+    let client = crate::llm::LlmClient::with_optimize_clients(
+        config.llm.clone(),
+        pool.optimize_client.clone(),
+        pool.optimize_retry_client.clone(),
+    );
     let script_instruction = text_normalizer::script_instruction(raw_text, o.script);
     // FLASH-P2-05：用终端带来的场景（没带 ⇒ 未知、不多行）。窗口标题不外发。
     let custom_words = (!o.vocabulary.is_empty()).then_some(o.vocabulary.as_slice());
@@ -441,7 +454,7 @@ fn llm_optimize(
         Err(e) => {
             mark_llm_failed();
             log::warn!(
-                "[FLASH-P0-510] remote LLM optimize failed (cooldown 30s), falling back: {e}"
+                "[FLASH-P0-510] remote LLM optimize failed (cooldown 3s), falling back: {e}"
             );
             Err(SKIP_LLM_FAILED)
         }
@@ -521,7 +534,8 @@ fn llm_translate(
         return None;
     }
     let pool = acquire_llm_pool()?;
-    let client = crate::llm::LlmClient::with_client(config.llm.clone(), pool.client.clone());
+    let client =
+        crate::llm::LlmClient::with_client(config.llm.clone(), pool.translate_client.clone());
     let script_instruction = llm_translate_script_instruction(text, o);
     // FLASH-P2-05：大模型翻译同样用终端场景。
     let scene = o.scene.clone();
@@ -557,7 +571,7 @@ fn llm_translate(
         Err(e) => {
             mark_llm_failed();
             log::warn!(
-                "[ASR-SERVER-491] remote LLM translate failed (cooldown 30s), trying offline: {e}"
+                "[ASR-SERVER-491] remote LLM translate failed (cooldown 3s), trying offline: {e}"
             );
             None
         }
