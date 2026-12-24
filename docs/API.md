@@ -4,7 +4,8 @@
 > 
 > - 服务版本：**flashasr 0.1.0**
 > - 协议版本：**1**（连接码 `v=1`，`/v1/status` 返回 `"protocol": 1`）
-> - 文档日期：2026-12-21
+> - 文档版本：**v1.5.0**（版本规则见 [§11](#11-版本与兼容规则)，历史见 [§13](#13-修改历史)）
+> - 文档日期：2026-12-23
 > - 参考实现：`tools/asr-client/feiyin_asr_client.py`（纯标准库 Python，可直接跑通全流程，也是服务端冒烟测试）
 
 ---
@@ -23,6 +24,7 @@
 10. [多语言示例](#10-多语言示例)
 11. [版本与兼容规则](#11-版本与兼容规则)
 12. [常见问题](#12-常见问题)
+13. [修改历史](#13-修改历史)
 
 ---
 
@@ -45,7 +47,7 @@ flashasr 是一个跑在用户自己电脑上的**本地实时语音识别服务
 | 繁简                     | 输出简体或繁体                                                                                          | ✅ 简 / 繁 / 跟服务端                                      |
 | 输出优化                   | 用服务端配置的大模型整理文字（可带输入场景）                                                                           | ✅ 开 / 关                                             |
 | 翻译                     | 终稿另给一份中↔英译文，方向按内容自动判定                                                                            | ✅ 开 / 关（可在说完时才决定）                                   |
-| 同音字纠错、去语气词与口吃重复、无效语音判定 | 固定内置                                                                                             | ❌ 不可关                                               |
+| 同音字纠错、去语气词与口吃重复、无效语音判定 | 固定内置（去口水/结巴可通过 `feiyin.enhanced_disfluency` 升级为增强档）                                        | ⚠️ 基础不可关 / ✅ 增强档可选                             |
 | 声纹                     | 服务端按 `user_id`（用户维度）累积声纹，同一用户跨电脑/手机共享同一份声纹，攒够后自动滤掉旁人声音                                           | ✅ 可重置（§7.2）                                         |
 
 ### 1.3 与阿里云百炼实时识别的关系
@@ -1913,6 +1915,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 | 连接码版本 | 连接码 `v`                   | `1`     | 连接码格式版本；终端不认识 ⇒ 拒绝并提示升级              |
 | 协议版本  | `/v1/status` → `protocol` | `1`     | WebSocket / HTTP 协议的大版本；不兼容的改动才会升    |
 | 服务版本  | `/v1/status` → `version`  | `0.1.0` | flashasr 程序版本（语义化版本号），用于判断某个增补功能是否可用 |
+| 文档版本  | 文档头部 / §13              | `v1.5.0` | 接口文档语义化版本（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清） |
 
 ### 11.2 兼容约定
 
@@ -1935,7 +1938,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 连接前（或首次配对后）请求一次 `GET /v1/status`：
 
 1. `protocol` 等于终端支持的版本 ⇒ 可接入。
-2. `version` 用于判断增补功能。0.1.0 已包含：本机配对文件、`scene` 场景参数、终稿扩展字段（`wordbook_hits` / `learn_suggestions` / `optimization_skipped`）、`usage.speech_ms`、`EngineRestarted` 错误码、`finish-task` 改翻译开关、HTTP `/v1/status` 与声纹重置、本机终端不绑设备。
+2. `version` 用于判断增补功能。截至当前文档版本 `v1.5.0`（服务版本 `0.1.0`），已包含：本机配对文件、`scene` 场景参数、终稿扩展字段（`wordbook_hits` / `learn_suggestions` / `optimization_skipped`）、`usage.speech_ms`、`EngineRestarted` 错误码、`finish-task` 改翻译开关、HTTP `/v1/status`（含 `max_sessions` / `active_sessions` / `free_sessions`）与声纹重置、本机终端不绑设备、`feiyin.word_times`、6 位配对码 `pair_code`、`user_id` 跨终端共享词库/声纹（`pair-terminal` / `get-wordbook` / `update-wordbook`）、`feiyin.enhanced_disfluency` 增强结巴/口水/重复词优化（默认关闭）。
 3. `llm_configured` 决定是否在界面上提供「输出优化」（没配时开了也会被跳过）。
 
 > `/v1/status` 本身是 0.1.0 加入的。请求它得到非 HTTP 响应或握手失败（而网络正常）时，可视为更早的服务端：只支持基础识别、翻译与三项开关。
@@ -2003,3 +2006,18 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 
 **Q20：`model`、`task_group` 这些字段要填什么？**
 随便填或不填，服务端忽略。保留它们只是为了与百炼代码通用。
+
+---
+
+## 13. 修改历史
+
+> 本表与仓库 git 提交记录对齐。**变更约定**：涉及线上协议、请求/响应字段、错误码或参考客户端参数时，必须在同一 PR 中同步递增文档版本（不兼容改动升 `major` 并同步提升协议号 `protocol`，向后兼容接口增补升 `minor`，纯文字勘误或排版澄清升 `patch`），更新头部「文档版本 / 文档日期」与本表，并同步更新 `docs/ASR-PROTOCOL.md`。
+
+| 文档版本 | 日期 | 协议 / 服务版本 | 变更类型 | 变更摘要 | 关联提交 / PR |
+| --- | --- | --- | --- | --- | --- |
+| `v1.5.0` | 2026-12-23 | `v1` / `0.1.0` | 接口增补 + 文档治理 | `run-task` 新增可选布尔参数 `parameters.feiyin.enhanced_disfluency`（默认 `false`），启用 A+B 增强结巴/口水/重复词管线（覆盖句前/句中/句尾纯犹豫词、口水词桥接、`CharTime` 停顿特征及同音截断前缀重说；无停顿单字 2 连叠保留）；`preview_text` 兜底路径接入去重与逐字时间重映射；参考客户端新增 `--enhanced-disfluency`；正式引入文档语义化版本号与修改历史 | `ad416b9`（PR #4） |
+| `v1.4.0` | 2026-12-21 | `v1` / `0.1.0` | 文档对齐 | 对齐 `API.md` 与 `ASR-PROTOCOL.md` 中的配对、词库、声纹接口及错误码全表（补齐 `KeyExpired` 首次绑定范围、`update-wordbook` 触发 `InvalidParameter` 的条件及百炼差异表）；备注：`ServiceMode`（`realtime` / `flash`）同期仅接入配置、管理界面及模型校验，未改变线上协议字段 | `cafa965`、`93594c1` |
+| `v1.3.0` | 2026-11-13 | `v1` / `0.1.0` | 接口增补 | 新增 6 位数字配对码 `pair_code`（独立展示、SHA-256 校验）与 `user_id`（`^[A-Za-z][A-Za-z0-9]{0,11}$`）跨终端共享词库/声纹；新增 WebSocket 动作 `pair-terminal`、`get-wordbook`、`update-wordbook`（及对应响应事件）；新增错误码 `InvalidPairCode`、`InvalidUserId`、`UserMismatch`；参考客户端同步新增对应参数 | `e514555` |
+| `v1.2.0` | 2026-10-30 | `v1` / `0.1.0` | 接口增补 | `run-task` 新增可选布尔参数 `parameters.feiyin.word_times`（默认 `true`；`false` 时跳过末尾强制对齐以加速出终稿）；预览帧繁简跟随 `chinese_script` | `d7b71e7` |
+| `v1.1.0` | 2026-10-30 | `v1` / `0.1.0` | 接口增补 + 文档建立 | 连接码前缀改为 `flash-asr://`（不兼容旧前缀 `feiyin-asr://`）；`finish-task` 支持携带翻译终值开关；`GET /v1/status` 新增 `max_sessions`、`active_sessions`、`free_sessions`；首次创建完整版 `docs/API.md`（含多语言示例与实测修正） | `191ec45`、`9875cee`、`fc986e2`、`e3888c1` |
+| `v1.0.0` | 2026-10-29 | `v1` / `0.1.0` | 初始发布 | 建立协议 v1 契约：TLS 1.3 指纹钉扎、`run-task` 双工 WebSocket、本机自动配对 `local-pairing.json`、`feiyin.scene`、终稿扩展（`wordbook_hits` / `learn_suggestions` / `optimization_skipped`）、`usage.speech_ms`、`EngineRestarted` 错误码、HTTP `GET /v1/status` 与 `POST /v1/profile/voiceprint/reset` | `01e0001`、`ea97adb`、`3e6471b`、`b6e21cb`、`9b3bc04` |

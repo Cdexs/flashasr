@@ -3,7 +3,7 @@
 > 给终端（飞音输入法、安卓 / iOS / 第三方程序）照着对接的契约。只描述线上能看到的行为，不依赖本仓库任何源码。
 > 本文与前台程序 `flashasr`（`src/front/`）逐条对应；两者不一致时以程序行为为准，并回来改本文。
 > 参考实现：`tools/asr-client/feiyin_asr_client.py`（Python，可直接跑通全流程，见 §9）。
-> 版本：v1（2026-10-17 一期；2026-10-29 增补 §1.5、§4.1 场景、§5.2 终稿扩展、§5.4 `speech_ms` / `EngineRestarted`、§5.5 HTTP 接口；2026-11-12 增补 6 位数字配对码校验、用户维度 `user_id` 跨终端共享词库/声纹、WebSocket 动作 `pair-terminal` / `get-wordbook` / `update-wordbook`，均向后兼容）。
+> 文档版本：**v1.5.0**（协议版本：`v1`；服务版本：`0.1.0`；最后更新：2026-12-23；变更历史见 [§10](#10-版本与修改历史)）。
 >
 > **完整接入文档见 `docs/API.md`**（含各语言示例）；本文与 API.md 不一致时**以 API.md 为准**。
 
@@ -382,3 +382,22 @@ Opus 音频、断线续传、`heartbeat` 保活包、手机走 LiveKit（WebRTC�
 ## 9. 参考客户端
 
 `tools/asr-client/feiyin_asr_client.py`：解析连接码 → 选地址 → TLS 钉扎 → 升级 → `run-task` → 按实时节奏发 WAV / PCM → 打印预览与终稿 → `task-finished`。用法见脚本头部说明。它同时是服务端的端到端冒烟测试。
+
+---
+
+## 10. 版本与修改历史
+
+> 本表与 [docs/API.md §13](./API.md#13-修改历史) 保持同步；完整说明与示例以 `docs/API.md` 为准。
+
+- **协议版本**：`v1`（仅不兼容改动升级）
+- **服务版本**：`0.1.0`
+- **文档版本**：`v1.5.0`（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清）
+
+| 文档版本 | 日期 | 变更摘要 | 关联提交 / PR |
+| --- | --- | --- | --- |
+| `v1.5.0` | 2026-12-23 | `run-task` 新增可选 `parameters.feiyin.enhanced_disfluency`（默认 `false`），启用 A+B 增强结巴/口水/重复词管线；参考客户端新增 `--enhanced-disfluency`；引入文档版本号与修改历史 | `ad416b9`（PR #4） |
+| `v1.4.0` | 2026-12-21 | 对齐 `API.md` 与本文配对、词库、声纹及错误码说明 | `93594c1` |
+| `v1.3.0` | 2026-11-13 | 新增 6 位配对码 `pair_code`、`user_id` 共享词库/声纹、`pair-terminal` / `get-wordbook` / `update-wordbook` 与相关错误码 | `e514555` |
+| `v1.2.0` | 2026-10-30 | 新增 `parameters.feiyin.word_times`（默认 `true`）；预览帧繁简跟随 `chinese_script` | `d7b71e7` |
+| `v1.1.0` | 2026-10-30 | 连接码前缀改为 `flash-asr://`；`finish-task` 可带翻译终值；`/v1/status` 新增会话容量字段；建立 `docs/API.md` | `191ec45`、`9875cee`、`e3888c1` |
+| `v1.0.0` | 2026-10-29 | 协议 v1 初始基线（含本机配对、`feiyin.scene`、终稿扩展、`speech_ms`、`EngineRestarted`、HTTP `/v1/status` 与声纹重置） | `01e0001`、`ea97adb`、`3e6471b`、`b6e21cb`、`9b3bc04` |
