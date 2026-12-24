@@ -45,7 +45,7 @@ const MAX_TOTAL_CHARS: usize = 24;
 // PROMPT-ARCH-018 步骤 2 修两处（对照任务书 §3.3 配套第 2 条）：
 //   ① 开头「The input text already contains normalized numbers」是假前提（ITN 会出错）→ 指向 L0-3；
 //   ② 末尾追加一句「本条款绝不授权删除单位/量词短语」，与 L0-1/L0-3 对齐。
-const UNIT_SYMBOL_PROTECTION: &str = "Number & Unit Symbol Preservation: The input may have been pre-processed by an automatic number-normalizer that is NOT infallible (see L0-3 SUSPECT INPUT). When the input does contain normalized numbers and unit symbols (e.g., 30°C, 50%, 3.5kg, 2026-07-27, 12:30), you MUST preserve these exactly as written — do NOT rewrite them back into Chinese word forms (e.g., do NOT turn 30°C into 30摄氏度), do NOT change the notation style, do NOT convert symbols to words or words to symbols, and do NOT recalculate, round, or re-express any numeric, time, or date value. You MUST NOT substitute one date/time expression for another (e.g., 4:45 MUST stay 4:45 — never 4:30 or 16:45; 明天 MUST stay 明天 — never 今天). This rule NEVER justifies deleting a unit or measure phrase — see L0-1 and L0-3.";
+const UNIT_SYMBOL_PROTECTION: &str = "Number & Unit Symbol Preservation: The input may have been pre-processed by an automatic number-normalizer that is NOT infallible (see L0-3 SUSPECT INPUT). When the input does contain normalized numbers and unit symbols (e.g., 30°C, 50%, 3.5kg, 2026-07-27, 12:30, 1.1.4, 0.9.8, v2.0.1), you MUST preserve these exactly as written — do NOT rewrite them back into Chinese word forms (e.g., do NOT turn 30°C into 30摄氏度, do NOT turn 1.1.4 or 0.9.8 into Chinese), do NOT change the notation style, do NOT convert symbols to words or words to symbols, and do NOT recalculate, round, or re-express any numeric, time, version, or date value. If a spoken multi-dot version number remains in Chinese or mixed form (e.g., 一点一点四, 1点1点4, 零点九点八), write it in Arabic dot notation (1.1.4, 0.9.8). Conversely, keep Chinese numerals in inline demonstrative, enumeration, indefinite, and degree phrases as Chinese characters (e.g., 这一点, 那一点, 还有一点, 另外一点, 有一点, 差一点, 好一点, 这一条, 那一条, 这一些, 那一些, 这一页, 第一点) — do NOT rewrite them into Arabic digits such as 这1点, 这1条, 这1些, 有1点, or 第1点 inline. You MUST NOT substitute one date/time expression for another (e.g., 4:45 MUST stay 4:45 — never 4:30 or 16:45; 明天 MUST stay 明天 — never 今天). This rule NEVER justifies deleting a unit or measure phrase — see L0-1 and L0-3.";
 // PROMPT-ARCH-020: 翻译路径与主路径吃同一份 ITN 输出（src/main.rs:2941 normalize_numbers 在
 // translate_requested 判定之前），假前提同样为假 → 08-02「2.80元斤 → 删『斤』」静默改错会在翻译下复现。
 // 经查 optimize_and_translate(:631-699) 独立拼装 system_content，不走 build_prompt_layers/render，
@@ -56,9 +56,11 @@ an automatic number-normalizer that is NOT infallible — if a number appears in
 (e.g., a price and a measure phrase that do not agree), do NOT delete the conflicting part, do NOT recompute \
 the number, and do NOT drop the measure phrase; preserve the inconsistency verbatim so the user can see and fix it. \
 In the <corrected> line, when the input does contain normalized numbers and unit symbols (e.g., 30°C, 50%, 3.5kg, \
-2026-07-27, 12:30), you MUST preserve these exactly as written — do NOT rewrite them back into Chinese word forms \
-(e.g., do NOT turn 30°C into 30摄氏度), do NOT change the notation style, and do NOT recalculate, round, or re-express \
-any numeric, time, or date value. You MUST NOT substitute one date/time expression for another (e.g., 4:45 MUST stay \
+2026-07-27, 12:30, 1.1.4, 0.9.8, v2.0.1), you MUST preserve these exactly as written — do NOT rewrite them back into Chinese word forms \
+(e.g., do NOT turn 30°C into 30摄氏度, do NOT turn 1.1.4 or 0.9.8 into Chinese), do NOT change the notation style, and do NOT recalculate, round, or re-express \
+any numeric, time, version, or date value. Keep Chinese numerals in inline demonstrative, enumeration, indefinite, and degree phrases as Chinese characters \
+(e.g., 这一点, 那一点, 有一点, 这一条, 那一条, 这一些, 那一些) — do NOT turn them into 这1点, 这1条, or 这1些. \
+You MUST NOT substitute one date/time expression for another (e.g., 4:45 MUST stay \
 4:45 — never 4:30 or 16:45; 明天 MUST stay 明天 — never 今天). This rule NEVER justifies deleting a unit or measure \
 phrase, even when the sentence reads awkwardly — preserve the unit so the user can see and fix it.";
 
