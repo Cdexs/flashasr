@@ -204,18 +204,16 @@ fn myers_middle(o: &[char], n: &[char], pre: usize) -> Option<Vec<Op>> {
 /// - 纯插入：零长时间落在新文字里前一个字的终点；插在最前面则取后面第一个有时间字的起点。
 ///   标点 / 空白继承邻字来源，字母数字记 `Estimated`。
 /// - 纯删除：时间随字消失。
-pub(crate) fn transfer(
-    old: &str,
+fn apply_ops_into(
+    ops: &[Op],
     old_times: &[Option<CharTime>],
-    new: &str,
+    new_chars: &[char],
 ) -> Vec<Option<CharTime>> {
-    let old_chars: Vec<char> = old.chars().collect();
-    let new_chars: Vec<char> = new.chars().collect();
     let mut out: Vec<Option<CharTime>> = vec![None; new_chars.len()];
-    if old_times.len() != old_chars.len() {
+    let old_len = old_times.len();
+    if ops.is_empty() && old_len == 0 && new_chars.is_empty() {
         return out;
     }
-
     let mut pure_ins = vec![false; new_chars.len()];
     // 相邻的删 / 插（不论顺序、不被 Equal 隔开）合成一个 hunk
     let mut dels: Vec<usize> = Vec::new();
@@ -228,11 +226,16 @@ pub(crate) fn transfer(
                         pure_ins[j] = true;
                     }
                 } else {
-                    let known: Vec<CharTime> = dels.iter().filter_map(|&i| old_times[i]).collect();
-                    if let Some(first) = known.first() {
-                        let b = known.iter().fold(first.begin, |a, t| a.min(t.begin));
-                        let e = known.iter().fold(first.end, |a, t| a.max(t.end));
-                        let src = known.iter().fold(first.src, |a, t| a.worst(t.src));
+                    let mut bound_pair: Option<(f32, f32, TsSource)> = None;
+                    for &i in dels.iter() {
+                        if let Some(t) = old_times[i] {
+                            bound_pair = Some(match bound_pair {
+                                None => (t.begin, t.end, t.src),
+                                Some((b, e, s)) => (b.min(t.begin), e.max(t.end), s.worst(t.src)),
+                            });
+                        }
+                    }
+                    if let Some((b, e, src)) = bound_pair {
                         let k = ins.len();
                         for (idx, &j) in ins.iter().enumerate() {
                             out[j] = Some(CharTime {
@@ -247,8 +250,8 @@ pub(crate) fn transfer(
             dels.clear();
             ins.clear();
         };
-    for op in diff_ops(&old_chars, &new_chars) {
-        match op {
+    for op in ops {
+        match *op {
             Op::Eq(i, j) => {
                 flush(&mut dels, &mut ins, &mut out);
                 out[j] = old_times[i];
@@ -280,6 +283,69 @@ pub(crate) fn transfer(
         };
     }
     out
+}
+
+pub(crate) fn transfer(
+    old: &str,
+    old_times: &[Option<CharTime>],
+    new: &str,
+) -> Vec<Option<CharTime>> {
+    if old == new {
+        return if old_times.len() == old.chars().count() {
+            old_times.to_vec()
+        } else {
+            vec![None; new.chars().count()]
+        };
+    }
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    if old_times.len() != old_chars.len() {
+        return vec![None; new_chars.len()];
+    }
+    let ops = diff_ops(&old_chars, &new_chars);
+    apply_ops_into(&ops, old_times, &new_chars)
+}
+
+/// 复用单次 `diff_ops` 同步搬运两组时间（用于实时预览同时搬运逐字时间与未稳定区下标标记）。
+pub(crate) fn transfer_pair(
+    old: &str,
+    times_a: &[Option<CharTime>],
+    times_b: &[Option<CharTime>],
+    new: &str,
+) -> (Vec<Option<CharTime>>, Vec<Option<CharTime>>) {
+    if old == new {
+        let n = new.chars().count();
+        let a = if times_a.len() == n {
+            times_a.to_vec()
+        } else {
+            vec![None; n]
+        };
+        let b = if times_b.len() == n {
+            times_b.to_vec()
+        } else {
+            vec![None; n]
+        };
+        return (a, b);
+    }
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    let a_ok = times_a.len() == old_chars.len();
+    let b_ok = times_b.len() == old_chars.len();
+    if !a_ok && !b_ok {
+        return (vec![None; new_chars.len()], vec![None; new_chars.len()]);
+    }
+    let ops = diff_ops(&old_chars, &new_chars);
+    let a = if a_ok {
+        apply_ops_into(&ops, times_a, &new_chars)
+    } else {
+        vec![None; new_chars.len()]
+    };
+    let b = if b_ok {
+        apply_ops_into(&ops, times_b, &new_chars)
+    } else {
+        vec![None; new_chars.len()]
+    };
+    (a, b)
 }
 
 // ───────────────────────── 估算补齐 ─────────────────────────

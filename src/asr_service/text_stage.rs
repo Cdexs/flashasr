@@ -82,61 +82,202 @@ fn step(text: String, times: Times, f: impl FnOnce(&str) -> String) -> (String, 
     (out, t)
 }
 
-/// 预览帧：同音纠错 ⇒ 数字规整（参数）⇒ 关标点时全剥 ⇒ 繁简（同终稿：跟终端 `chinese_script`）。
-/// 繁简放最后：同音 / 数字规则按简体写；预览与终稿用同一个转换函数，选了繁体时两者字形一致。
-pub(crate) fn apply_preview(
+fn step_pair(
+    text: String,
+    times: Times,
+    marks: Option<Times>,
+    f: impl FnOnce(&str) -> String,
+) -> (String, Times, Option<Times>) {
+    let out = f(&text);
+    if out == text {
+        return (text, times, marks);
+    }
+    match marks {
+        Some(m) => {
+            let (t, nm) = char_times::transfer_pair(&text, &times, &m, &out);
+            (out, t, Some(nm))
+        }
+        None => {
+            let t = char_times::transfer(&text, &times, &out);
+            (out, t, None)
+        }
+    }
+}
+
+/// 进程级复用的 `(current_thread runtime, reqwest::Client)` 连接池：
+/// - 无需新增 `rt-multi-thread` Cargo 特性；
+/// - 借出/归还（RAII）保证多路并发会话互不冲突且各自复用热 TCP/TLS 连接；
+/// - 缓存上限 4 份，空闲时零后台线程开销。
+const MAX_LLM_POOL_SIZE: usize = 4;
+
+struct LlmRuntimePool {
+    rt: tokio::runtime::Runtime,
+    client: reqwest::Client,
+}
+
+struct LlmPoolGuard {
+    inner: Option<LlmRuntimePool>,
+}
+
+impl std::ops::Deref for LlmPoolGuard {
+    type Target = LlmRuntimePool;
+    fn deref(&self) -> &Self::Target {
+        self.inner
+            .as_ref()
+            .expect("pool item present while borrowed")
+    }
+}
+
+impl Drop for LlmPoolGuard {
+    fn drop(&mut self) {
+        if let Some(item) = self.inner.take() {
+            let mut g = llm_pool_cell().lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() < MAX_LLM_POOL_SIZE {
+                g.push(item);
+            }
+        }
+    }
+}
+
+fn llm_pool_cell() -> &'static Mutex<Vec<LlmRuntimePool>> {
+    static LLM_POOL: OnceLock<Mutex<Vec<LlmRuntimePool>>> = OnceLock::new();
+    LLM_POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 大模型连续失败（连接/超时/错误）后的短时熔断冷却窗口：冷却期内 0ms 直接回落本地结果，
+/// 到期自动放行 1 次探测；恢复后立即清零。与标点服务的 30s 冷却策略一致。
+const LLM_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn llm_cooldown_cell() -> &'static Mutex<Option<std::time::Instant>> {
+    static CELL: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+fn llm_in_cooldown() -> bool {
+    let g = llm_cooldown_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.is_some_and(|until| std::time::Instant::now() < until)
+}
+
+fn mark_llm_failed() {
+    *llm_cooldown_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + LLM_COOLDOWN);
+}
+
+fn clear_llm_cooldown() {
+    *llm_cooldown_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn acquire_llm_pool() -> Option<LlmPoolGuard> {
+    if let Some(item) = llm_pool_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+    {
+        return Some(LlmPoolGuard { inner: Some(item) });
+    }
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            log::warn!("[FLASH-P0-510] remote LLM runtime build failed: {e}");
+            return None;
+        }
+    };
+    let _guard = rt.enter();
+    let client = crate::llm::LlmClient::build_http_client();
+    Some(LlmPoolGuard {
+        inner: Some(LlmRuntimePool { rt, client }),
+    })
+}
+
+/// 预览帧单趟处理：同音纠错 ⇒ 数字规整（参数）⇒ 关标点时全剥 ⇒ 繁简，同时算出处理后 `tentative`。
+/// 相比旧版分两次调用 `apply_preview` + `preview_tentative`，预处理耗时直接减半。
+pub(crate) fn apply_preview_with_tentative(
     text: &str,
     times: &[Option<CharTime>],
+    tentative: usize,
     o: &TextOpts,
-) -> (String, Times) {
-    let cur = (text.to_string(), times.to_vec());
-    let cur = step(cur.0, cur.1, |t| {
+) -> (String, Times, usize) {
+    let t_start = std::time::Instant::now();
+    let n = text.chars().count();
+    let marks = (tentative > 0).then(|| {
+        (0..n)
+            .map(|i| {
+                Some(CharTime {
+                    begin: i as f32,
+                    end: i as f32,
+                    src: char_times::TsSource::Aligned,
+                })
+            })
+            .collect::<Times>()
+    });
+    let cur = step_pair(text.to_string(), times.to_vec(), marks, |t| {
         homophone::apply_homophone_fix(t.to_string(), true)
     });
     let cur = if o.itn {
-        step(cur.0, cur.1, itn::normalize_numbers)
+        step_pair(cur.0, cur.1, cur.2, itn::normalize_numbers)
     } else {
         cur
     };
     let cur = if o.punctuation {
         cur
     } else {
-        step(cur.0, cur.1, |t| {
+        step_pair(cur.0, cur.1, cur.2, |t| {
             punctuation::apply_l2_postprocess(t, false, false).0
         })
     };
-    step(cur.0, cur.1, |t| {
+    let (out_text, out_times, out_marks) = step_pair(cur.0, cur.1, cur.2, |t| {
         text_normalizer::normalize_text_for_language(t, o.script)
-    })
+    });
+    let out_tentative = match out_marks {
+        Some(m) => {
+            let stable = n.saturating_sub(tentative) as f32;
+            m.iter()
+                .rev()
+                .take_while(|t| t.map_or(true, |t| t.end >= stable))
+                .count()
+        }
+        None => 0,
+    };
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[PERF-PREVIEW] itn={} chars={} out_chars={} ms={:.3}",
+            o.itn,
+            n,
+            out_text.chars().count(),
+            t_start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    (out_text, out_times, out_tentative)
 }
 
-/// 预览的「末尾未稳定字数」换算到处理后的文字（数字规整等会改字数，如「一百二十」⇒「120」）。
-/// 做法：每个原字的「时间」记成它的下标，过一遍同样的节点，处理后末尾那些落在未稳定区的字即未稳定。
-/// 被替换的一组字按比例分摊原字位置（`transfer` 均分），落点在未稳定区的算未稳定：「我有一百二十」
-/// 末 2 字未稳 ⇒「我有120」末 2 字（「20」）未稳。末尾无位置的字（插入）一律算未稳。
+/// 预览帧：同音纠错 ⇒ 数字规整（参数）⇒ 关标点时全剥 ⇒ 繁简（同终稿：跟终端 `chinese_script`）。
+/// 繁简放最后：同音 / 数字规则按简体写；预览与终稿用同一个转换函数，选了繁体时两者字形一致。
+#[cfg(test)]
+pub(crate) fn apply_preview(
+    text: &str,
+    times: &[Option<CharTime>],
+    o: &TextOpts,
+) -> (String, Times) {
+    let (out, t, _) = apply_preview_with_tentative(text, times, 0, o);
+    (out, t)
+}
+
+/// 预览的「末尾未稳定字数」换算到处理后的文字（保留供既有单测调用）。
+#[cfg(test)]
 pub(crate) fn preview_tentative(text: &str, tentative: usize, o: &TextOpts) -> usize {
-    if tentative == 0 {
-        return 0;
-    }
-    let n = text.chars().count();
-    let stable = n.saturating_sub(tentative) as f32;
-    let marks: Times = (0..n)
-        .map(|i| {
-            Some(CharTime {
-                begin: i as f32,
-                end: i as f32,
-                src: char_times::TsSource::Aligned,
-            })
-        })
-        .collect();
-    let (_, m) = apply_preview(text, &marks, o);
-    m.iter()
-        .rev()
-        .take_while(|t| t.map_or(true, |t| t.end >= stable))
-        .count()
+    apply_preview_with_tentative(text, &[], tentative, o).2
 }
 
 /// 终稿：全部节点（顺序见模块头）。只有口水词 ⇒ 空文本。`config` 只供输出优化取服务端统一大模型配置。
+#[cfg(test)]
 pub(crate) fn apply_final(
     text: &str,
     times: &[Option<CharTime>],
@@ -173,11 +314,19 @@ pub(crate) fn apply_final_with(
     });
     // 输出优化的繁简指令按「同音纠错后、数字规整前」的文字定（同本机 `run_llm_stage` 的 `raw_text`）。
     let raw_text = cur.0.clone();
+    let t_itn = std::time::Instant::now();
     let cur = if o.itn {
         step(cur.0, cur.1, itn::normalize_numbers)
     } else {
         cur
     };
+    if o.itn && log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[PERF-ITN] chars={} ms={:.3}",
+            cur.0.chars().count(),
+            t_itn.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     let optimized = if o.optimize {
         match llm_optimize(&cur.0, &raw_text, config, o) {
             Ok(Some((t, suggestions))) => {
@@ -205,11 +354,19 @@ pub(crate) fn apply_final_with(
     } else {
         cur
     };
+    let t_punct = std::time::Instant::now();
     let cur = if o.punctuation && !llm_handled {
         step(cur.0, cur.1, |t| punctuate(&o.model_dir, t))
     } else {
         cur
     };
+    if o.punctuation && !llm_handled && log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[PERF-PUNCT] chars={} ms={:.1}",
+            cur.0.chars().count(),
+            t_punct.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     step(cur.0, cur.1, |t| {
         punctuation::apply_l2_postprocess(t, o.punctuation, o.strip_trailing).0
     })
@@ -238,22 +395,19 @@ fn llm_optimize(
     if pre_llm_text.trim().is_empty() {
         return Ok(None);
     }
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            log::warn!("[FLASH-P0-510] remote LLM optimize: runtime failed: {e}");
-            return Err(SKIP_LLM_FAILED);
-        }
+    if llm_in_cooldown() {
+        log::debug!("[FLASH-P0-510] remote LLM in cooldown; skipping immediately");
+        return Err(SKIP_LLM_FAILED);
+    }
+    let Some(pool) = acquire_llm_pool() else {
+        return Err(SKIP_LLM_FAILED);
     };
-    let client = crate::llm::LlmClient::new(config.llm.clone());
+    let client = crate::llm::LlmClient::with_client(config.llm.clone(), pool.client.clone());
     let script_instruction = text_normalizer::script_instruction(raw_text, o.script);
     // FLASH-P2-05：用终端带来的场景（没带 ⇒ 未知、不多行）。窗口标题不外发。
     let custom_words = (!o.vocabulary.is_empty()).then_some(o.vocabulary.as_slice());
     let t_llm = std::time::Instant::now();
-    let res = rt.block_on(client.optimize_with_words(
+    let res = pool.rt.block_on(client.optimize_with_words(
         pre_llm_text,
         script_instruction,
         o.punctuation,
@@ -272,6 +426,7 @@ fn llm_optimize(
     }
     match res {
         Ok(r) if !r.text.trim().is_empty() => {
+            clear_llm_cooldown();
             // 同本机 FMT-LLM-005：大模型输出只做繁简（不动大小写）。
             let suggestions = r.suggestions.into_iter().map(|s| s.word).collect();
             Ok(Some((
@@ -284,7 +439,10 @@ fn llm_optimize(
             Err(SKIP_LLM_FAILED)
         }
         Err(e) => {
-            log::warn!("[FLASH-P0-510] remote LLM optimize failed, falling back: {e}");
+            mark_llm_failed();
+            log::warn!(
+                "[FLASH-P0-510] remote LLM optimize failed (cooldown 30s), falling back: {e}"
+            );
             Err(SKIP_LLM_FAILED)
         }
     }
@@ -358,22 +516,18 @@ fn llm_translate(
     config: &AppConfig,
     o: &TextOpts,
 ) -> Option<String> {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            log::warn!("[ASR-SERVER-491] remote LLM translate: runtime failed: {e}");
-            return None;
-        }
-    };
-    let client = crate::llm::LlmClient::new(config.llm.clone());
+    if llm_in_cooldown() {
+        log::debug!("[ASR-SERVER-491] remote LLM in cooldown; falling back to offline NLLB");
+        return None;
+    }
+    let pool = acquire_llm_pool()?;
+    let client = crate::llm::LlmClient::with_client(config.llm.clone(), pool.client.clone());
     let script_instruction = llm_translate_script_instruction(text, o);
     // FLASH-P2-05：大模型翻译同样用终端场景。
     let scene = o.scene.clone();
     let custom_words = (!o.vocabulary.is_empty()).then_some(o.vocabulary.as_slice());
-    match rt.block_on(client.optimize_and_translate_with_words(
+    let t_tr = std::time::Instant::now();
+    let res = pool.rt.block_on(client.optimize_and_translate_with_words(
         text,
         target,
         script_instruction,
@@ -382,14 +536,29 @@ fn llm_translate(
         false,
         true,
         custom_words,
-    )) {
-        Ok(r) if !r.text.trim().is_empty() => Some(r.text),
+    ));
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!(
+            "[PERF-TRANSLATE] via=llm ok={} in_chars={} ms={:.1}",
+            res.is_ok(),
+            text.chars().count(),
+            t_tr.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    match res {
+        Ok(r) if !r.text.trim().is_empty() => {
+            clear_llm_cooldown();
+            Some(r.text)
+        }
         Ok(_) => {
             log::warn!("[ASR-SERVER-491] remote LLM translate returned empty text");
             None
         }
         Err(e) => {
-            log::warn!("[ASR-SERVER-491] remote LLM translate failed, trying offline: {e}");
+            mark_llm_failed();
+            log::warn!(
+                "[ASR-SERVER-491] remote LLM translate failed (cooldown 30s), trying offline: {e}"
+            );
             None
         }
     }

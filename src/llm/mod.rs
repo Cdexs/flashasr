@@ -516,13 +516,20 @@ fn build_prompt_layers(
 }
 
 impl LlmClient {
-    pub fn new(config: LlmConfig) -> Self {
-        let client = reqwest::Client::builder()
+    pub(crate) fn build_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .build()
-            .expect("Failed to build HTTP client");
+            .expect("Failed to build HTTP client")
+    }
+
+    pub(crate) fn with_client(config: LlmConfig, client: reqwest::Client) -> Self {
         Self { client, config }
+    }
+
+    pub fn new(config: LlmConfig) -> Self {
+        Self::with_client(config, Self::build_http_client())
     }
 
     pub fn update_config(&mut self, config: LlmConfig) {

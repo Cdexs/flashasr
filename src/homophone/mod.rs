@@ -10,7 +10,7 @@
 //! 🔴 只修 **ASR 听错**（同音同调的单向替换），表内每条都经「单向无歧义 + 变体非词 +
 //! 变体不嵌于更长词 + 无繁体/语法助词」四道过滤（详见 `homophone-rules.toml` 头注）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// 内置默认规则（`include_str!` 编译期嵌入；exe 同级同名文件存在则覆盖）。
@@ -31,9 +31,10 @@ struct RuleFile {
     fix: Vec<FixEntry>,
 }
 
-/// 编译后的替换表（按 `from` 长度降序，保证最长匹配优先）。
+/// 编译后的替换表（按首字分桶、桶内按 `from` 长度降序，保证 O(1) 未命中与最长匹配优先）。
 struct CompiledRules {
     entries: Vec<(String, String)>,
+    by_first: HashMap<char, Vec<(String, String)>>,
 }
 
 impl CompiledRules {
@@ -54,31 +55,53 @@ impl CompiledRules {
         // 同一 from 只保留首个（去重）。
         let mut seen: HashSet<String> = HashSet::new();
         entries.retain(|(f, _)| seen.insert(f.clone()));
-        Self { entries }
+        let mut by_first: HashMap<char, Vec<(String, String)>> = HashMap::new();
+        for (from, to) in &entries {
+            if let Some(first) = from.chars().next() {
+                by_first
+                    .entry(first)
+                    .or_default()
+                    .push((from.clone(), to.clone()));
+            }
+        }
+        Self { entries, by_first }
     }
 
-    /// 单趟最长匹配替换（不重叠）。
+    /// 单趟最长匹配替换（不重叠）；无命中时直接返回原文拷贝，避免多余分配与扫描。
     fn apply_once(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
+        if self.by_first.is_empty() || text.is_empty() {
+            return text.to_string();
+        }
+        let mut out: Option<String> = None;
         let mut i = 0usize;
         while i < text.len() {
             let rest = &text[i..];
-            let mut matched = false;
-            for (from, to) in &self.entries {
-                if rest.starts_with(from.as_str()) {
-                    out.push_str(to);
-                    i += from.len();
-                    matched = true;
-                    break;
+            let ch = rest.chars().next().expect("non-empty rest");
+            let mut matched: Option<(&str, usize)> = None;
+            if let Some(bucket) = self.by_first.get(&ch) {
+                for (from, to) in bucket {
+                    if rest.starts_with(from.as_str()) {
+                        matched = Some((to.as_str(), from.len()));
+                        break;
+                    }
                 }
             }
-            if !matched {
-                let ch = rest.chars().next().expect("non-empty rest");
-                out.push(ch);
+            if let Some((to, from_len)) = matched {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(text.len());
+                    s.push_str(&text[..i]);
+                    s
+                });
+                buf.push_str(to);
+                i += from_len;
+            } else {
+                if let Some(ref mut buf) = out {
+                    buf.push(ch);
+                }
                 i += ch.len_utf8();
             }
         }
-        out
+        out.unwrap_or_else(|| text.to_string())
     }
 
     /// 应用规则 = 单趟最长匹配替换。
@@ -132,17 +155,17 @@ fn rules() -> &'static CompiledRules {
 /// HOMOPHONE-NODE-318：本地同音纠错节点（**管线无关**，谁要谁挂）。
 ///
 /// - `enabled == false` ⇒ **原样返回**，一个字符不动
-/// - `enabled == true` ⇒ 按规则表做最长匹配替换（迭代到不动点，保幂等）
+/// - `enabled == true` ⇒ 按规则表做最长匹配替换（单趟最长匹配，保幂等）
 ///
 /// **纯函数契约**：规则在**首次调用**时经 `OnceLock` 加载一次（不在每次调用做 IO），
-/// 无全局可变状态。变化时打一行 `log::info!`（同 `apply_filler_strip` 风格）。
+/// 无全局可变状态。变化时打一行 `log::debug!`（避免热路径明文 `info!` 日志开销）。
 pub fn apply_homophone_fix(text: String, enabled: bool) -> String {
     if !enabled {
         return text;
     }
     let fixed = rules().apply(&text);
     if fixed != text {
-        log::info!("Homophone fix applied: '{}' -> '{}'", text, fixed);
+        log::debug!("Homophone fix applied: '{}' -> '{}'", text, fixed);
     }
     fixed
 }

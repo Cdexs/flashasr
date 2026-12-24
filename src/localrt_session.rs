@@ -233,7 +233,7 @@ pub(crate) fn run_acc_windows(
         // PIPE-SPEED-457 ①：最近拼接、可按对齐时间重拼的窗 `(seq, dispatch_idx, 窗口绝对起点秒)`。
         let mut refine_meta: Option<(usize, usize, f32)> = None;
         // PHANTOM-406-459 ②：已派发未收割窗口的整窗音频（兜底文本对齐用；收割即移除）。
-        let mut window_audio_keep: std::collections::HashMap<usize, Vec<f32>> =
+        let mut window_audio_keep: std::collections::HashMap<usize, Arc<[f32]>> =
             std::collections::HashMap::new();
         // FIX-PREVIEW-HARVEST-380（A）：结果处理**单一定义** —— select 循环与
         // 收尾 drain 共用，保证该线程内 `push_window(` 只出现一处（防两份再漂移）。
@@ -936,7 +936,8 @@ pub(crate) fn run_acc_windows(
                                                         &window_audio,
                                                         &window_samples_vec,
                                                     );
-                                                    window_audio_keep.insert(window_seq, window_audio.clone());
+                                                    let window_audio: Arc<[f32]> = Arc::from(window_audio);
+                                                    window_audio_keep.insert(window_seq, Arc::clone(&window_audio));
                                                     let _ = task_tx.send((
                                                         window_seq,
                                                         $idx,
@@ -1012,7 +1013,8 @@ pub(crate) fn run_acc_windows(
                                                         &audio,
                                                         &samples,
                                                     );
-                                                    window_audio_keep.insert(window_seq, audio.clone());
+                                                    let audio: Arc<[f32]> = Arc::from(audio);
+                                                    window_audio_keep.insert(window_seq, Arc::clone(&audio));
                                                     let _ = task_tx.send((
                                                         window_seq,
                                                         last_dispatch_idx,

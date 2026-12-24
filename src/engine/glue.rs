@@ -735,28 +735,46 @@ fn punctuate_via_service(model_dir: &Path, enabled: bool, text: &str) -> String 
 }
 
 /// FIX-VOICEPRINT-FALLBACK-421：剥掉标点供**重新整段打点**（含中英标点）。数字中的小数点 / 千分
-/// 逗号（两侧皆 ASCII 数字）保留，防 `3.14` → `314`。
-fn strip_punct_for_repunct(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (i, &c) in chars.iter().enumerate() {
-        let is_punct = matches!(
+/// 逗号（两侧皆 ASCII 数字）保留，防 `3.14` → `314`。无标点需剥时零拷贝直传。
+fn strip_punct_for_repunct(text: &str) -> std::borrow::Cow<'_, str> {
+    let is_target_punct = |c: char| {
+        matches!(
             c,
             '，' | '。' | '、' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':'
-        );
-        if !is_punct {
-            out.push(c);
-            continue;
-        }
-        if matches!(c, '.' | ',') {
+        )
+    };
+    if !text.chars().any(is_target_punct) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Option<String> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        let strip = if !is_target_punct(c) {
+            false
+        } else if matches!(c, '.' | ',') {
             let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
             let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
-            if prev_digit && next_digit {
-                out.push(c); // 数字内部的小数点 / 千分逗号保留。
-            }
+            !(prev_digit && next_digit)
+        } else {
+            true
+        };
+        if strip {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                for &pc in &chars[..i] {
+                    s.push(pc);
+                }
+                s
+            });
+            let _ = buf;
+        } else if let Some(ref mut buf) = out {
+            buf.push(c);
         }
     }
-    out
+    match out {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(text),
+    }
 }
 
 /// FIX-PREVIEW-HARVEST-380（A）：滑窗解码结果载荷
@@ -786,7 +804,7 @@ enum AccWorkerMsg {
 type AccTaskMsg = (
     usize,
     usize,
-    Vec<f32>,
+    Arc<[f32]>,
     Option<f32>,
     std::time::Instant,
     Option<Vec<(usize, usize)>>,
