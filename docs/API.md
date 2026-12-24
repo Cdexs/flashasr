@@ -4,8 +4,8 @@
 > 
 > - 服务版本：**flashasr 0.1.0**
 > - 协议版本：**1**（连接码 `v=1`，`/v1/status` 返回 `"protocol": 1`）
-> - 文档版本：**v1.5.0**（版本规则见 [§11](#11-版本与兼容规则)，历史见 [§13](#13-修改历史)）
-> - 文档日期：2026-12-23
+> - 文档版本：**v1.6.0**（版本规则见 [§11](#11-版本与兼容规则)，历史见 [§13](#13-修改历史)）
+> - 文档日期：2026-12-24
 > - 参考实现：`tools/asr-client/feiyin_asr_client.py`（纯标准库 Python，可直接跑通全流程，也是服务端冒烟测试）
 
 ---
@@ -418,7 +418,7 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 | `payload.task_group` / `task` / `function` / `model` / `input` | —                 |     | —       | 忽略（保留是为了与百炼代码通用）                                                                                                           |
 | `parameters.format`                                            | string            |     | `"pcm"` | 只收 `pcm`（大小写不限），其它 ⇒ `UnsupportedFormat`                                                                                   |
 | `parameters.sample_rate`                                       | integer           |     | `16000` | 只收 `16000`，其它 ⇒ `UnsupportedFormat`                                                                                        |
-| `parameters.inverse_text_normalization_enabled`                | boolean           |     | `true`  | 数字规整（ITN）：「三点五公斤」⇒「3.5公斤」，「一百二十」⇒「120」                                                                                     |
+| `parameters.inverse_text_normalization_enabled`                | boolean           |     | `true`  | 数字规整（ITN）：「三点五公斤」⇒「3.5公斤」，「一百二十」⇒「120」；支持多点版本号（如「一点一点四」⇒`1.1.4`、「零点九点八」⇒`0.9.8`）与锚定单点版本号（如「v二点零」⇒`v2.0`、「版本一点四」⇒`版本1.4`），并在指示/列举/序数/程度短语（「这一点那一点」「这一条那一条」「这一些那一些」「还有一点」「有一点」等）内保留汉字「一」 |
 | `parameters.punctuation_prediction_enabled`                    | boolean           |     | `true`  | 标点。`true` ⇒ 终稿整段按语义重新打标点；`false` ⇒ 预览、终稿、译文**全部去掉标点**                                                                      |
 | `parameters.translation_enabled`                               | boolean           |     | `false` | 终稿另给一份译文（§5.7）。方向按内容自动判定，不可指定。可在 `finish-task` 里改（§5.5）                                                                    |
 | `parameters.vocabulary`                                        | string[] 或 object |     | 无       | 额外热词（与服务端存储在该 `user_id` 下的用户词库和系统词库自动合并），见下文「热词规则」                                                                         |
@@ -430,7 +430,7 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 | `parameters.feiyin.strip_trailing_punct`                       | boolean           |     | `false` | 去掉终稿句末标点（句中保留）。只作用于原文，不作用于译文                                                                                               |
 | `parameters.feiyin.chinese_script`                             | string            |     | 跟服务端设置  | `"simplified"`（简体）/ `"traditional"`（繁体），大小写与首尾空白不限；其它值或缺省 ⇒ 跟服务端设置                                                         |
 | `parameters.feiyin.word_times`                                 | boolean           |     | `true`  | 终稿 `words` 是否要精确逐字时间。`false` ⇒ 说完后最后一段不再做强制对齐，终稿约快 0.25 秒，但最后一段的逐字时间改为估算（文字不变）。只要文字、不用时间（如输入法）时建议传 `false`；做字幕等需要准确时间时保持缺省 |
-| `parameters.feiyin.enhanced_disfluency`                        | boolean           |     | `false` | 启用增强结巴 / 口水 / 重复词优化。`true` ⇒ 启用增强管线（覆盖句前/句中/句尾纯犹豫词、口水词桥接重复、`CharTime` 停顿特征与同音截断前缀重说；无停顿单字 2 连叠仍保留，如「金灿灿」「傻兮兮」）；`false` 或缺省 ⇒ 回落既有保守规则 |
+| `parameters.feiyin.enhanced_disfluency`                        | boolean           |     | `false` | 启用增强结巴 / 口水 / 重复词优化。`true` ⇒ 启用增强管线（覆盖句前/句中/句尾纯犹豫词、口水词桥接重复、`CharTime` 停顿特征与同音截断前缀重说；加载中/日/韩/英四语种叠词与拟声拟态保护词表 `disfluency-rules.toml`，保护词表内叠词/拟态词如「金灿灿」「傻兮兮」「キラキラ」「반짝반짝」「had had」「bye bye」，并对未受保护单字 2 连叠与 ≥3 连叠执行折叠，日文假名排除 `・` 与 `ー`）；`false` 或缺省 ⇒ 回落既有保守规则 |
 | `parameters.feiyin.scene`                                      | object            |     | 场景未知    | 输入场景，供输出优化 / 大模型翻译调整写法。不是对象或解析失败 ⇒ 视为未知                                                                                    |
 | `parameters.feiyin.scene.kind`                                 | string            |     | `""`    | 见下方场景取值表                                                                                                                   |
 | `parameters.feiyin.scene.style_hint`                           | string            |     | `""`    | 自由文字风格提示，如「正式」「口语、简短」                                                                                                      |
@@ -832,7 +832,7 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 | 2   | 先去掉识别出的标点，留给第 8 步统一重打                      | 仅 `punctuation_prediction_enabled = true` 时                           |
 | 3   | 无效语音判定：只剩语气词 ⇒ 终稿为空串，后续全部跳过（也不翻译）          | 固定开                                                                   |
 | 4   | 同音字纠错                                      | 固定开                                                                   |
-| 5   | 数字规整（ITN）                                  | `inverse_text_normalization_enabled`                                  |
+| 5   | 数字规整（ITN，含多点/锚定单点版本号与语义「一」保留/还原）          | `inverse_text_normalization_enabled`                                  |
 | 6   | 输出优化（大模型）；没做（没要 / 没配 / 失败）⇒ 繁简转换 + 英文大小写规整 | `feiyin.output_optimization_enabled`（开翻译时不在这一步做，见 §6.3）               |
 | 7   | 单位符号补充规整                                   | `inverse_text_normalization_enabled`                                  |
 | 8   | 补标点：已有标点则保留；日文 / 韩文用专用规则；其余用标点模型按语义整段重打    | `punctuation_prediction_enabled = true` 且第 6 步**不是**大模型做成的（大模型已经打好标点） |
@@ -873,7 +873,7 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 - `/v1/status` 的 `llm_configured = false`。
 - 要了输出优化（且没开翻译）⇒ 终稿照常出，文字走本地处理，`output.feiyin.optimization_skipped = "llm_not_configured"`。终端可提示用户「对方未配置大模型，已按普通模式输出」。
 - 开了翻译 ⇒ 用离线翻译模型，照常给译文。
-- 大模型调用超时 / 出错 ⇒ `optimization_skipped = "llm_failed"`（或翻译退回离线模型），**不会**导致整段识别失败。
+- 大模型调用超时 / 出错 ⇒ `optimization_skipped = "llm_failed"`（或翻译退回离线模型），**不会**导致整段识别失败。服务端已启用连接池复用与 **`3 秒` 快速熔断冷却**（优化与翻译共享，冷却期内直接跳过网络请求走本地兜底/离线翻译）；输出优化将建连超时（首轮 `1 秒`，仅连接失败后等待 `300 ms` 重试 1 次、上限 `2 秒`）与生成等待超时（`3 秒`）分离，非连接类错误或二次失败立即回退优化前结果（翻译保持 `10 秒` 单次上限，不受影响）。
 
 ---
 
@@ -1915,7 +1915,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 | 连接码版本 | 连接码 `v`                   | `1`     | 连接码格式版本；终端不认识 ⇒ 拒绝并提示升级              |
 | 协议版本  | `/v1/status` → `protocol` | `1`     | WebSocket / HTTP 协议的大版本；不兼容的改动才会升    |
 | 服务版本  | `/v1/status` → `version`  | `0.1.0` | flashasr 程序版本（语义化版本号），用于判断某个增补功能是否可用 |
-| 文档版本  | 文档头部 / §13              | `v1.5.0` | 接口文档语义化版本（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清） |
+| 文档版本  | 文档头部 / §13              | `v1.6.0` | 接口文档语义化版本（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清） |
 
 ### 11.2 兼容约定
 
@@ -1938,7 +1938,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 连接前（或首次配对后）请求一次 `GET /v1/status`：
 
 1. `protocol` 等于终端支持的版本 ⇒ 可接入。
-2. `version` 用于判断增补功能。截至当前文档版本 `v1.5.0`（服务版本 `0.1.0`），已包含：本机配对文件、`scene` 场景参数、终稿扩展字段（`wordbook_hits` / `learn_suggestions` / `optimization_skipped`）、`usage.speech_ms`、`EngineRestarted` 错误码、`finish-task` 改翻译开关、HTTP `/v1/status`（含 `max_sessions` / `active_sessions` / `free_sessions`）与声纹重置、本机终端不绑设备、`feiyin.word_times`、6 位配对码 `pair_code`、`user_id` 跨终端共享词库/声纹（`pair-terminal` / `get-wordbook` / `update-wordbook`）、`feiyin.enhanced_disfluency` 增强结巴/口水/重复词优化（默认关闭）。
+2. `version` 用于判断增补功能。截至当前文档版本 `v1.6.0`（服务版本 `0.1.0`），已包含：本机配对文件、`scene` 场景参数、终稿扩展字段（`wordbook_hits` / `learn_suggestions` / `optimization_skipped`）、`usage.speech_ms`、`EngineRestarted` 错误码、`finish-task` 改翻译开关、HTTP `/v1/status`（含 `max_sessions` / `active_sessions` / `free_sessions`）与声纹重置、本机终端不绑设备、`feiyin.word_times`、6 位配对码 `pair_code`、`user_id` 跨终端共享词库/声纹（`pair-terminal` / `get-wordbook` / `update-wordbook`）、`feiyin.enhanced_disfluency` 增强结巴/口水/重复词优化（默认关闭；开启时含中/日/韩/英四语种叠词与拟态保护词表及未保护单字 2 连叠折叠）、ITN 多点/锚定单点版本号与语义「一」保留/还原、大模型 `3 秒` 快速熔断及建连/生成超时分离。
 3. `llm_configured` 决定是否在界面上提供「输出优化」（没配时开了也会被跳过）。
 
 > `/v1/status` 本身是 0.1.0 加入的。请求它得到非 HTTP 响应或握手失败（而网络正常）时，可视为更早的服务端：只支持基础识别、翻译与三项开关。
@@ -2015,6 +2015,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 
 | 文档版本 | 日期 | 协议 / 服务版本 | 变更类型 | 变更摘要 | 关联提交 / PR |
 | --- | --- | --- | --- | --- | --- |
+| `v1.6.0` | 2026-12-24 | `v1` / `0.1.0` | 行为更新（向后兼容） | 同步 `main`（PR #9～#12）线上实际行为：① `feiyin.enhanced_disfluency: true` 新增中/日/韩/英四语种精简叠词与拟声拟态保护词表（`disfluency-rules.toml`，不随包分发原始大词库，exe 同级可覆盖），保护强/弱叠词并启用未保护单字 2 连叠无停顿折叠（日文假名排除 `・` 与 `ー`）；② ITN 支持多点版本号（`1.1.4`、`0.9.8`）与锚定单点版本号（`v2.0`、`版本1.4`），并在指示/列举/序数/程度短语内保留并还原汉字「一」；③ 服务端大模型启用连接池复用与 `3s` 快速熔断冷却（优化与翻译共享），输出优化分离建连超时（首轮 `1s` / 连接失败等 `300ms` 重试 `2s`）与生成等待超时（`3s`），非连接失败或二次失败立即回退优化前文本；④ 补充预览单遍计算与热路径提速（无协议字段变动） | `b77c5b8`、`6e841ab`、`3dcc4fd`、`4268613`（PR #9～#12） |
 | `v1.5.0` | 2026-12-23 | `v1` / `0.1.0` | 接口增补 + 文档治理 | `run-task` 新增可选布尔参数 `parameters.feiyin.enhanced_disfluency`（默认 `false`），启用 A+B 增强结巴/口水/重复词管线（覆盖句前/句中/句尾纯犹豫词、口水词桥接、`CharTime` 停顿特征及同音截断前缀重说；无停顿单字 2 连叠保留）；`preview_text` 兜底路径接入去重与逐字时间重映射；参考客户端新增 `--enhanced-disfluency`；正式引入文档语义化版本号与修改历史 | `ad416b9`（PR #4） |
 | `v1.4.0` | 2026-12-21 | `v1` / `0.1.0` | 文档对齐 | 对齐 `API.md` 与 `ASR-PROTOCOL.md` 中的配对、词库、声纹接口及错误码全表（补齐 `KeyExpired` 首次绑定范围、`update-wordbook` 触发 `InvalidParameter` 的条件及百炼差异表）；备注：`ServiceMode`（`realtime` / `flash`）同期仅接入配置、管理界面及模型校验，未改变线上协议字段 | `cafa965`、`93594c1` |
 | `v1.3.0` | 2026-11-13 | `v1` / `0.1.0` | 接口增补 | 新增 6 位数字配对码 `pair_code`（独立展示、SHA-256 校验）与 `user_id`（`^[A-Za-z][A-Za-z0-9]{0,11}$`）跨终端共享词库/声纹；新增 WebSocket 动作 `pair-terminal`、`get-wordbook`、`update-wordbook`（及对应响应事件）；新增错误码 `InvalidPairCode`、`InvalidUserId`、`UserMismatch`；参考客户端同步新增对应参数 | `e514555` |

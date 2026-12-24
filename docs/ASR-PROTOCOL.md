@@ -3,7 +3,7 @@
 > 给终端（飞音输入法、安卓 / iOS / 第三方程序）照着对接的契约。只描述线上能看到的行为，不依赖本仓库任何源码。
 > 本文与前台程序 `flashasr`（`src/front/`）逐条对应；两者不一致时以程序行为为准，并回来改本文。
 > 参考实现：`tools/asr-client/feiyin_asr_client.py`（Python，可直接跑通全流程，见 §9）。
-> 文档版本：**v1.5.0**（协议版本：`v1`；服务版本：`0.1.0`；最后更新：2026-12-23；变更历史见 [§10](#10-版本与修改历史)）。
+> 文档版本：**v1.6.0**（协议版本：`v1`；服务版本：`0.1.0`；最后更新：2026-12-24；变更历史见 [§10](#10-版本与修改历史)）。
 >
 > **完整接入文档见 `docs/API.md`**（含各语言示例）；本文与 API.md 不一致时**以 API.md 为准**。
 
@@ -162,18 +162,18 @@ Authorization: Bearer <key>
 | `header.task_id` | ✅ | — | 空 ⇒ `InvalidParameter`。后续 `finish-task` 与所有事件都带它 |
 | `parameters.format` | | `pcm` | 一期**只收** `pcm`（大小写不限），其它 ⇒ `UnsupportedFormat` |
 | `parameters.sample_rate` | | `16000` | 一期**只收** 16000，其它 ⇒ `UnsupportedFormat` |
-| `parameters.inverse_text_normalization_enabled` | | `true` | 数字规整（「三点五公斤」⇒「3.5公斤」） |
+| `parameters.inverse_text_normalization_enabled` | | `true` | 数字规整（「三点五公斤」⇒「3.5公斤」）；支持多点/锚定单点版本号（如 `1.1.4`、`0.9.8`、`v2.0`、`版本1.4`）并在指示/列举/序数/程度短语（「这一点那一点」「这一条那一条」「这一些那一些」「还有一点」「有一点」等）内保留并还原汉字「一」 |
 | `parameters.punctuation_prediction_enabled` | | `true` | 补标点；`false` ⇒ 预览、终稿、译文**全部去标点** |
 | `parameters.translation_enabled` | | `false` | 终稿另给一份译文（§5.3）。方向按内容自动：含汉字 ⇒ 译成英文，否则译成中文；`translation_target_languages` 忽略。**翻译引擎跟输出优化开关**：开了输出优化 ⇒ 大模型一次完成「优化 + 翻译」（此时原文不再单独优化）；没开 ⇒ 服务端离线翻译模型 |
 | `parameters.vocabulary` | | 无 | 额外热词（字符串数组或 `{词: 权重}`）。识别时服务端会自动读取该 `user_id` 存储在服务端的词库（用户词条 + 系统词条，按命中频次排序），并与这里附加的词去重合并注入精解与大模型 |
 | `parameters.feiyin.user_id` | ✅ | — | §1.4，1～12 位字母开头+字母数字。不合规 ⇒ `InvalidUserId` 并断开；同一连接已鉴权后可省略 |
 | `parameters.feiyin.device_id` / `device_name` | ✅ | — | §1.4，最长 32 位硬件序列号与设备名。缺/超长 ⇒ `MissingDeviceInfo` 并断开；同一连接已鉴权后可省略 |
 | `parameters.feiyin.pair_code` | 首次 | — | 6 位数字配对码（首次绑定远程终端必填；已绑定或本机终端可省略）。错/缺失 ⇒ `InvalidPairCode` 并断开 |
-| `parameters.feiyin.output_optimization_enabled` | | `false` | 输出优化（大模型整理文字）。大模型用服务端统一配置；服务端没配 ⇒ 跳过此步、照常出结果 |
+| `parameters.feiyin.output_optimization_enabled` | | `false` | 输出优化（大模型整理文字）。大模型用服务端统一配置；服务端没配 ⇒ 跳过此步、照常出结果。服务端已启用连接池复用与 `3s` 快速熔断冷却（与翻译共享）；输出优化建连超时 `1s`（仅连接失败等 `300ms` 重试 `2s`）、生成等待超时 `3s`，失败立即回退优化前文本 |
 | `parameters.feiyin.strip_trailing_punct` | | `false` | 去掉句末标点（句中标点保留） |
 | `parameters.feiyin.chinese_script` | | 服务端设置 | `"simplified"` / `"traditional"`；其它值 ⇒ 跟服务端设置 |
 | `parameters.feiyin.word_times` | | `true` | 终稿要不要精确逐字时间；`false` ⇒ 说完后最后一段不做强制对齐（终稿约快 0.25s，最后一段时间改估算，文字不变） |
-| `parameters.feiyin.enhanced_disfluency` | | `false` | 启用增强结巴 / 口水 / 重复词优化；`false` 或缺省 ⇒ 回落既有保守规则，`true` ⇒ 启用 A+B 增强管线（句前/句中/句尾纯犹豫词、口水词桥接、`CharTime` 停顿特征、同音截断前缀重说；无停顿单字 2 连叠保留） |
+| `parameters.feiyin.enhanced_disfluency` | | `false` | 启用增强结巴 / 口水 / 重复词优化；`false` 或缺省 ⇒ 回落既有保守规则，`true` ⇒ 启用 A+B 增强管线（句前/句中/句尾纯犹豫词、口水词桥接、`CharTime` 停顿特征、同音截断前缀重说；加载中/日/韩/英四语种叠词与拟声拟态保护词表 `disfluency-rules.toml`，保护词表内叠词/拟态词并对未受保护单字 2 连叠与 ≥3 连叠执行折叠，日文假名排除 `・` 与 `ー`） |
 | `parameters.feiyin.scene` | | 未知场景 | 输入场景，供输出优化 / 大模型翻译调整写法：`{"kind": "chat", "style_hint": "", "multiline_safe": false}`。`kind` 取 `chat` / `agent` / `email` / `doc` / `ide_terminal` / `browser`，其它 ⇒ 未知；`style_hint` 自由文字风格提示（如「正式」）；`multiline_safe` = 目标输入框能否接受换行。窗口标题、程序名**不要传**（隐私） |
 | `header.streaming`、`payload.task_group / task / function / model / input` | | — | 服务端忽略，照百炼写即可（方便同一份代码对接百炼） |
 
@@ -391,10 +391,11 @@ Opus 音频、断线续传、`heartbeat` 保活包、手机走 LiveKit（WebRTC�
 
 - **协议版本**：`v1`（仅不兼容改动升级）
 - **服务版本**：`0.1.0`
-- **文档版本**：`v1.5.0`（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清）
+- **文档版本**：`v1.6.0`（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清）
 
 | 文档版本 | 日期 | 变更摘要 | 关联提交 / PR |
 | --- | --- | --- | --- |
+| `v1.6.0` | 2026-12-24 | 同步 `main` 实际行为：`enhanced_disfluency: true` 新增中/日/韩/英四语种叠词/拟态保护词表并启用未保护单字 2 连叠折叠；ITN 支持多点/锚定单点版本号与语义「一」保留/还原；大模型启用 `3s` 快速熔断与建连（`1s`/`2s`）/生成等待（`3s`）超时分离及 `300ms` 连接失败单次重试 | `b77c5b8`、`6e841ab`、`3dcc4fd`、`4268613`（PR #9～#12） |
 | `v1.5.0` | 2026-12-23 | `run-task` 新增可选 `parameters.feiyin.enhanced_disfluency`（默认 `false`），启用 A+B 增强结巴/口水/重复词管线；参考客户端新增 `--enhanced-disfluency`；引入文档版本号与修改历史 | `ad416b9`（PR #4） |
 | `v1.4.0` | 2026-12-21 | 对齐 `API.md` 与本文配对、词库、声纹及错误码说明 | `93594c1` |
 | `v1.3.0` | 2026-11-13 | 新增 6 位配对码 `pair_code`、`user_id` 共享词库/声纹、`pair-terminal` / `get-wordbook` / `update-wordbook` 与相关错误码 | `e514555` |
