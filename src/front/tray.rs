@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{
+    CheckMenuItem, Icon as MenuIcon, IconMenuItem, Menu, MenuEvent, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -35,6 +37,142 @@ const ICON_RESOURCE_ID: u16 = 1;
 
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicBool = AtomicBool::new(false);
+
+/// 16×16 菜单项图标（内嵌 RGBA 像素，零外部图片依赖）。
+const MENU_ICON_SIZE: u32 = 16;
+
+fn build_menu_icon(grid: &[&str; 16], rgba: [u8; 4]) -> Option<MenuIcon> {
+    let mut buf = vec![0u8; (MENU_ICON_SIZE * MENU_ICON_SIZE * 4) as usize];
+    for (y, row) in grid.iter().enumerate() {
+        for (x, ch) in row.chars().take(16).enumerate() {
+            if ch != '.' && ch != ' ' {
+                let idx = (y * 16 + x) * 4;
+                buf[idx..idx + 4].copy_from_slice(&rgba);
+            }
+        }
+    }
+    MenuIcon::from_rgba(buf, MENU_ICON_SIZE, MENU_ICON_SIZE).ok()
+}
+
+/// 打开管理界面：电光蓝窗口图标
+fn icon_manager() -> Option<MenuIcon> {
+    #[rustfmt::skip]
+    const G: [&str; 16] = [
+        "................",
+        "..############..",
+        ".##############.",
+        ".##..##..######.",
+        ".##############.",
+        ".##..........##.",
+        ".##.####.##..##.",
+        ".##.####.##..##.",
+        ".##..........##.",
+        ".##.##.####..##.",
+        ".##.##.####..##.",
+        ".##..........##.",
+        ".##############.",
+        "..############..",
+        "................",
+        "................",
+    ];
+    build_menu_icon(&G, [0x25, 0x63, 0xEB, 0xFF])
+}
+
+/// 以实时流式启动：翠绿声波图标
+fn icon_realtime() -> Option<MenuIcon> {
+    #[rustfmt::skip]
+    const G: [&str; 16] = [
+        "................",
+        ".......##.......",
+        ".......##.......",
+        "....##.##.##....",
+        "....##.##.##....",
+        ".##.##.##.##.##.",
+        ".##.##.##.##.##.",
+        ".##.##.##.##.##.",
+        ".##.##.##.##.##.",
+        ".##.##.##.##.##.",
+        "....##.##.##....",
+        "....##.##.##....",
+        ".......##.......",
+        ".......##.......",
+        "................",
+        "................",
+    ];
+    build_menu_icon(&G, [0x10, 0xB9, 0x81, 0xFF])
+}
+
+/// 以极速转写（Flash）启动：琥珀金闪电图标
+fn icon_flash() -> Option<MenuIcon> {
+    #[rustfmt::skip]
+    const G: [&str; 16] = [
+        "................",
+        "........####....",
+        ".......####.....",
+        "......####......",
+        ".....####.......",
+        "....####........",
+        "...##########...",
+        "...##########...",
+        "........####....",
+        ".......####.....",
+        "......####......",
+        ".....####.......",
+        "....####........",
+        "....###.........",
+        "................",
+        "................",
+    ];
+    build_menu_icon(&G, [0xF5, 0x9E, 0x0B, 0xFF])
+}
+
+/// 停止服务：柔和红圆角停止方块
+fn icon_stop() -> Option<MenuIcon> {
+    #[rustfmt::skip]
+    const G: [&str; 16] = [
+        "................",
+        "................",
+        "................",
+        "....########....",
+        "...##########...",
+        "...##########...",
+        "...##########...",
+        "...##########...",
+        "...##########...",
+        "...##########...",
+        "...##########...",
+        "...##########...",
+        "....########....",
+        "................",
+        "................",
+        "................",
+    ];
+    build_menu_icon(&G, [0xEF, 0x44, 0x44, 0xFF])
+}
+
+/// 退出：中性灰电源图标
+fn icon_exit() -> Option<MenuIcon> {
+    #[rustfmt::skip]
+    const G: [&str; 16] = [
+        "................",
+        ".......##.......",
+        ".......##.......",
+        "....##.##.##....",
+        "...##..##..##...",
+        "..##...##...##..",
+        "..##...##...##..",
+        "..##...##...##..",
+        "..##........##..",
+        "..##........##..",
+        "...##......##...",
+        "....##....##....",
+        ".....######.....",
+        "................",
+        "................",
+        "................",
+    ];
+    build_menu_icon(&G, [0x64, 0x74, 0x8B, 0xFF])
+}
 
 struct Strings {
     open: &'static str,
@@ -202,9 +340,9 @@ pub fn shutdown() {
 struct TrayItems {
     mode_realtime: CheckMenuItem,
     mode_flash: CheckMenuItem,
-    start_realtime: MenuItem,
-    start_flash: MenuItem,
-    stop_service: MenuItem,
+    start_realtime: IconMenuItem,
+    start_flash: IconMenuItem,
+    stop_service: IconMenuItem,
     pause: CheckMenuItem,
 }
 
@@ -214,7 +352,7 @@ fn run() {
     let running = SHARED.get().is_some();
     let cur_mode = SHARED.get().map(|sh| sh.mode).unwrap_or(cfg.mode);
 
-    let open = MenuItem::new(s.open, true, None);
+    let open = IconMenuItem::new(s.open, true, icon_manager(), None);
     let mode_realtime = CheckMenuItem::new(
         s.mode_realtime,
         true,
@@ -228,11 +366,11 @@ fn run() {
         return;
     }
 
-    let start_realtime = MenuItem::new(s.start_realtime, !running, None);
-    let start_flash = MenuItem::new(s.start_flash, !running, None);
-    let stop_service = MenuItem::new(s.stop_service, running, None);
+    let start_realtime = IconMenuItem::new(s.start_realtime, !running, icon_realtime(), None);
+    let start_flash = IconMenuItem::new(s.start_flash, !running, icon_flash(), None);
+    let stop_service = IconMenuItem::new(s.stop_service, running, icon_stop(), None);
     let pause = CheckMenuItem::new(s.pause, running, false, None);
-    let exit = MenuItem::new(s.exit, true, None);
+    let exit = IconMenuItem::new(s.exit, true, icon_exit(), None);
 
     let menu = Menu::new();
     if let Err(e) = menu.append_items(&[
