@@ -232,18 +232,34 @@ pub(crate) struct PreviewModel(pub(crate) sherpa_onnx::OfflineRecognizer);
 unsafe impl Send for PreviewModel {}
 unsafe impl Sync for PreviewModel {}
 
-/// ASR-SERVER-491：远程会话所需的已加载模型（本机本地实时档在用的那一份，不另加载）。
+/// ASR-SERVER-491：远程会话所需的已加载模型（本机本地实时档或 Flash 模式在用的那一份，不另加载）。
 #[derive(Clone)]
 pub(crate) struct RemoteEngines {
-    pub(crate) preview: Arc<PreviewModel>,
+    /// Realtime 模式下为 `Some(SenseVoice)`；Flash 模式下为 `None`（不加载预览模型）。
+    pub(crate) preview: Option<Arc<PreviewModel>>,
     pub(crate) acc: Arc<AccEngine>,
 }
 
-/// ASR-SERVER-491：当前本地实时档的模型登记处。本地实时 `Transcriber` 构造时登记、释放时注销
+/// ASR-SERVER-491：当前本地实时 / Flash 档的模型登记处。构造时登记、释放时注销
 ///（只注销自己那份 —— 重载时新实例先登记、旧实例后释放）。
 static REMOTE_ENGINES: Mutex<Option<RemoteEngines>> = Mutex::new(None);
 
-/// ASR-SERVER-491：取当前可供远程会话使用的模型；本机不在本地实时档 / 模型未加载 ⇒ `None`
+/// Flash 模式加载器：只加载 Qwen3-ASR 1.7B 精解与 0.6B 强制对齐器，**不加载 SenseVoice 预览模型，
+/// 也不预热 3D-Speaker 声纹模型**。加载成功后登记到 `REMOTE_ENGINES`（`preview: None`）。
+pub(crate) fn load_flash_engines(model_dir: &Path) -> Result<Arc<AccEngine>> {
+    let mut offline_recognizer = create_qwen3_recognizer(model_dir)
+        .context("Flash: 本地 accuracy (Qwen3-ASR 1.7B) 模型缺失或加载失败")?;
+    offline_recognizer.attach_aligner(model_dir);
+    let acc = Arc::new(offline_recognizer);
+    *REMOTE_ENGINES.lock().unwrap_or_else(|e| e.into_inner()) = Some(RemoteEngines {
+        preview: None,
+        acc: Arc::clone(&acc),
+    });
+    log::info!("Flash: Qwen3-ASR 1.7B (+ aligner) loaded without SenseVoice/voiceprint");
+    Ok(acc)
+}
+
+/// ASR-SERVER-491：取当前可供远程会话使用的模型；模型未加载 ⇒ `None`
 ///（服务回「未就绪」，不为远程单独加载模型 —— 设计 §7）。
 pub(crate) fn remote_engines() -> Option<RemoteEngines> {
     REMOTE_ENGINES
@@ -252,7 +268,7 @@ pub(crate) fn remote_engines() -> Option<RemoteEngines> {
         .clone()
 }
 
-/// 识别服务是否就绪（本机已加载本地实时模型）；只看有无，不克隆（托盘高频轮询用）。
+/// 识别服务是否就绪（本机已加载模型）；只看有无，不克隆（托盘高频轮询用）。
 pub(crate) fn remote_engines_ready() -> bool {
     REMOTE_ENGINES
         .lock()
@@ -1880,7 +1896,7 @@ impl Transcriber {
             let offline_recognizer = Arc::new(offline_recognizer);
             let preview_recognizer = Arc::new(PreviewModel(preview_recognizer));
             *REMOTE_ENGINES.lock().unwrap_or_else(|e| e.into_inner()) = Some(RemoteEngines {
-                preview: Arc::clone(&preview_recognizer),
+                preview: Some(Arc::clone(&preview_recognizer)),
                 acc: Arc::clone(&offline_recognizer),
             });
             return Ok(Self {

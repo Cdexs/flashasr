@@ -122,7 +122,7 @@ impl Shared {
         }
     }
 
-    fn paused(&self) -> bool {
+    pub(crate) fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
 
@@ -158,15 +158,58 @@ impl Shared {
             online,
             engine_online,
             local_realtime_ready: engine_online && st.local_realtime,
+            flash_ready: engine_online && st.flash,
             llm_configured: engine_online && st.llm,
             load_error: st.load_error,
-            max_sessions: if engine_online && st.local_realtime {
+            max_sessions: if engine_online
+                && match self.mode {
+                    ServiceMode::Realtime => st.local_realtime,
+                    ServiceMode::Flash => st.flash,
+                } {
                 st.max_sessions
             } else {
                 0
             },
             active_sessions: self.core.active_sessions(),
         }
+    }
+
+    /// HTTP 接口终端鉴权（与 WebSocket `authorize` 共用 `TerminalStore::authorize_full`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_http_terminal(
+        &self,
+        key: &str,
+        ip: IpAddr,
+        user_id: Option<&str>,
+        device_id: &str,
+        device_name: &str,
+        pair_code: Option<&str>,
+        now: i64,
+        net: &'static str,
+    ) -> Result<(String, String), AuthError> {
+        let res = self.with_store(|st| {
+            let local_ok = st
+                .check_key(key, now)
+                .and_then(|t| local_from_loopback(t.local, ip));
+            if let Err(e) = local_ok {
+                return (Err(e), false);
+            }
+            match st.authorize_full(key, user_id, device_id, device_name, pair_code, now, true) {
+                Ok((id, uid, mut dirty)) => {
+                    if let Some(t) = st.get_mut(&id) {
+                        t.last_login_ts = now;
+                        t.last_net = net.to_string();
+                        dirty = true;
+                    }
+                    (Ok((id, uid)), dirty)
+                }
+                Err(e) => (Err(e), false),
+            }
+        });
+        if res.is_ok() {
+            self.succeed(ip);
+        }
+        res
     }
 
     /// FLASH-P2b-01：终端列表（未撤销的；本机终端排最前，其余按添加时间）。
@@ -333,7 +376,7 @@ impl Shared {
         self.lockout.locked(ip, Instant::now())
     }
 
-    fn fail(&self, ip: IpAddr) {
+    pub(crate) fn fail(&self, ip: IpAddr) {
         if self.lockout.fail(ip, Instant::now()) {
             log::warn!("[asr-gateway] {ip} 连续鉴权失败，锁定 10 分钟");
         }
@@ -424,14 +467,21 @@ pub async fn serve_conn(
     }
     let _ = tcp.set_nodelay(true);
     let mut key = None;
-    let hs = async {
+    let tls_and_head = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let mut tls = acceptor.accept(tcp).await.ok()?;
-        // FLASH-P2-04：先读请求头；`GET /v1/status` 就地回答，其余字节倒回给 WebSocket 握手。
         let head = status::read_head(&mut tls).await.ok()?;
-        if let Some((api, key)) = status::api_request(&head) {
-            answer_api(&shared, ip, api, key, &mut tls).await;
-            return None;
-        }
+        Some((tls, head))
+    })
+    .await;
+    let Ok(Some((mut tls, head))) = tls_and_head else {
+        return;
+    };
+    // FLASH-P2-04 / Flash HTTP：命中普通 HTTP 接口 ⇒ 脱离 10s 握手超时，交由 HTTP 处理器执行。
+    if let Some(http_head) = status::parse_http_head(&head) {
+        answer_api(&shared, ip, &http_head, &mut tls).await;
+        return;
+    }
+    let hs = async {
         let tls = status::Rewind::new(head, tls);
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
@@ -519,53 +569,95 @@ struct Conn {
 type Ws =
     tokio_tungstenite::WebSocketStream<status::Rewind<tokio_rustls::server::TlsStream<TcpStream>>>;
 
-/// FLASH-P2-04 / 05：回普通 HTTP 接口。都要带有效终端 key（与识别同一把，失败计入锁定）。
-/// - `/v1/status`：暂停中照常回（带 `paused`）；
-/// - `/v1/profile/voiceprint/reset`：只重置**调用方自己**的声纹（终端由 key 确定，不收别的参数）。
+/// FLASH-P2-04 / 05 + Flash HTTP：回普通 HTTP 接口。都要带有效终端 key（与识别同一把，失败计入锁定）。
 async fn answer_api(
     shared: &Shared,
     ip: IpAddr,
-    api: status::Api,
-    key: Option<String>,
+    head: &status::HttpHead,
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
 ) {
     use tokio::io::AsyncWriteExt;
-    let terminal = key.and_then(|k| {
-        let _g = lock(&shared.store);
-        TerminalStore::load()
-            .check_key(&k, now_ts())
-            .and_then(|t| local_from_loopback(t.local, ip).map(|_| t.id.clone()))
-            .ok()
-    });
-    let resp = if let Some(terminal_id) = terminal {
-        match api {
-            status::Api::Status => {
+    let Some(key) = head.bearer_key.as_deref() else {
+        shared.fail(ip);
+        let resp = status::http_response(
+            401,
+            "Unauthorized",
+            &json!({ "error": AuthError::InvalidKey.code() }),
+        );
+        let _ = tls.write_all(&resp).await;
+        let _ = tls.shutdown().await;
+        return;
+    };
+    let resp = match head.api {
+        status::Api::Status => {
+            let ok = {
+                let _g = lock(&shared.store);
+                crate::flash_http::check_http_key(&TerminalStore::load(), key, ip, now_ts()).is_ok()
+            };
+            if ok {
                 let st = shared.core.engine_status();
                 status::http_response(
                     200,
                     "OK",
                     &status::status_body(
+                        shared.mode,
                         shared.core.engine_up(),
                         st.local_realtime,
+                        st.flash,
                         st.llm,
                         shared.paused(),
                         st.max_sessions,
                         shared.core.active_sessions(),
                     ),
                 )
-            }
-            status::Api::VoiceprintReset => {
-                shared.reset_voiceprint(&terminal_id);
-                status::http_response(200, "OK", &json!({ "reset": true }))
+            } else {
+                shared.fail(ip);
+                status::http_response(
+                    401,
+                    "Unauthorized",
+                    &json!({ "error": AuthError::InvalidKey.code() }),
+                )
             }
         }
-    } else {
-        shared.fail(ip);
-        status::http_response(
-            401,
-            "Unauthorized",
-            &json!({ "error": AuthError::InvalidKey.code() }),
-        )
+        status::Api::VoiceprintReset => {
+            if shared.mode == ServiceMode::Flash {
+                status::http_response(
+                    409,
+                    "Conflict",
+                    &json!({
+                        "error": "ModeMismatch",
+                        "message": "voiceprint is disabled in flash mode",
+                    }),
+                )
+            } else {
+                let tid = {
+                    let _g = lock(&shared.store);
+                    crate::flash_http::check_http_key(&TerminalStore::load(), key, ip, now_ts())
+                        .ok()
+                };
+                if let Some(terminal_id) = tid {
+                    shared.reset_voiceprint(&terminal_id);
+                    status::http_response(200, "OK", &json!({ "reset": true }))
+                } else {
+                    shared.fail(ip);
+                    status::http_response(
+                        401,
+                        "Unauthorized",
+                        &json!({ "error": AuthError::InvalidKey.code() }),
+                    )
+                }
+            }
+        }
+        status::Api::FlashAsr => {
+            crate::flash_http::handle_flash_asr(shared, ip, key, head, tls).await
+        }
+        status::Api::PairTerminal => {
+            crate::flash_http::handle_pair_terminal(shared, ip, key, head, tls).await
+        }
+        status::Api::GetWordbook => crate::flash_http::handle_get_wordbook(shared, ip, key, head),
+        status::Api::UpdateWordbook => {
+            crate::flash_http::handle_update_wordbook(shared, ip, key, head, tls).await
+        }
     };
     let _ = tls.write_all(&resp).await;
     let _ = tls.shutdown().await;
@@ -599,6 +691,7 @@ fn failed(task_id: &str, code: &str, msg: &str) -> Message {
 fn end_code(e: &str) -> &'static str {
     match e {
         "not_ready" => "ModelNotReady",
+        "mode_mismatch" => "ModeMismatch",
         "capacity" => "ServiceBusy",
         // FLASH-P2-01：引擎崩溃 / 重启时进行中的会话（前台 `core_link`）。
         "engine_restarted" => "EngineRestarted",
@@ -933,6 +1026,16 @@ impl Conn {
     }
 
     async fn run_task(&mut self, ws: &mut Ws, task_id: String, payload: &Value) -> bool {
+        if self.shared.mode != ServiceMode::Realtime {
+            return ws
+                .send(failed(
+                    &task_id,
+                    "ModeMismatch",
+                    "service is running in flash mode; use POST /v1/asr/flash",
+                ))
+                .await
+                .is_ok();
+        }
         let fail = |code: &str, msg: &str| failed(&task_id, code, msg);
         if task_id.is_empty() {
             return ws
@@ -1010,6 +1113,9 @@ impl Conn {
             enhanced_disfluency: p["feiyin"]["enhanced_disfluency"]
                 .as_bool()
                 .unwrap_or(false),
+            flash: false,
+            language: String::new(),
+            context: String::new(),
         };
         let (session, rx) = self.shared.core.open(&params);
         self.task = Some(Task {

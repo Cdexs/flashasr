@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER,
 };
 
+use crate::asr_shared::settings::{ServiceMode, ServiceSettings};
 use crate::ws::Shared;
 
 /// 服务在跑时由 `run()` 填上；没填 = 总开关关着。
@@ -37,6 +38,12 @@ static DONE: AtomicBool = AtomicBool::new(false);
 
 struct Strings {
     open: &'static str,
+    mode_menu: &'static str,
+    mode_realtime: &'static str,
+    mode_flash: &'static str,
+    start_realtime: &'static str,
+    start_flash: &'static str,
+    stop_service: &'static str,
     pause: &'static str,
     exit: &'static str,
     off: &'static str,
@@ -46,10 +53,17 @@ struct Strings {
     paused: &'static str,
     /// `{n}` = 在线终端数。
     running: &'static str,
+    running_flash: &'static str,
 }
 
 const ZH_HANS: Strings = Strings {
     open: "打开管理界面",
+    mode_menu: "服务模式",
+    mode_realtime: "实时流式",
+    mode_flash: "极速转写 (Flash)",
+    start_realtime: "以实时流式启动",
+    start_flash: "以极速转写启动",
+    stop_service: "停止服务",
     pause: "暂停接入",
     exit: "退出",
     off: "识别服务已关闭",
@@ -58,10 +72,17 @@ const ZH_HANS: Strings = Strings {
     load_failed: "模型加载失败，请打开管理界面查看",
     paused: "已暂停接入",
     running: "运行中 · {n} 个终端在线",
+    running_flash: "运行中（极速转写）",
 };
 
 const ZH_HANT: Strings = Strings {
     open: "開啟管理介面",
+    mode_menu: "服務模式",
+    mode_realtime: "即時串流",
+    mode_flash: "極速轉寫 (Flash)",
+    start_realtime: "以即時串流啟動",
+    start_flash: "以極速轉寫啟動",
+    stop_service: "停止服務",
     pause: "暫停接入",
     exit: "結束",
     off: "辨識服務已關閉",
@@ -70,10 +91,17 @@ const ZH_HANT: Strings = Strings {
     load_failed: "模型載入失敗，請開啟管理介面查看",
     paused: "已暫停接入",
     running: "執行中 · {n} 個終端在線",
+    running_flash: "執行中（極速轉寫）",
 };
 
 const EN: Strings = Strings {
     open: "Open Manager",
+    mode_menu: "Service Mode",
+    mode_realtime: "Realtime",
+    mode_flash: "Flash",
+    start_realtime: "Start in Realtime Mode",
+    start_flash: "Start in Flash Mode",
+    stop_service: "Stop Service",
     pause: "Pause Connections",
     exit: "Exit",
     off: "Recognition service is off",
@@ -82,6 +110,7 @@ const EN: Strings = Strings {
     load_failed: "Model loading failed — open the manager for details",
     paused: "Connections paused",
     running: "Running · {n} terminal(s) online",
+    running_flash: "Running (Flash)",
 };
 
 /// 系统界面语言 ⇒ 菜单文字。中文按地区分简繁（台港澳 ⇒ 繁體），其余英文。
@@ -107,20 +136,46 @@ fn tooltip(s: &Strings, shared: Option<&Shared>) -> String {
         None => s.off.to_string(),
         Some(sh) => {
             let st = sh.status();
+            let ready = match st.mode {
+                ServiceMode::Realtime => st.local_realtime_ready,
+                ServiceMode::Flash => st.flash_ready,
+            };
             if !st.engine_online {
                 s.engine_starting.to_string()
             } else if !st.load_error.is_empty() {
                 s.load_failed.to_string()
-            } else if !st.local_realtime_ready {
+            } else if !ready {
                 s.loading.to_string()
             } else if st.paused {
                 s.paused.to_string()
+            } else if st.mode == ServiceMode::Flash {
+                s.running_flash.to_string()
             } else {
                 s.running.replace("{n}", &st.online.len().to_string())
             }
         }
     };
     format!("flashasr · {text}")
+}
+
+/// 保存托盘选定的运行模式 / 启停开关；`watch_settings` 会在 1 秒内平滑重启服务生效。
+fn apply_mode_setting(mode: ServiceMode, force_enable: Option<bool>) {
+    let mut cfg = ServiceSettings::load();
+    cfg.mode = mode;
+    if let Some(en) = force_enable {
+        cfg.enabled = en;
+    }
+    if let Err(e) = cfg.save() {
+        log::warn!("[flashasr] 托盘保存设置失败：{e}");
+    }
+}
+
+fn apply_stop_service() {
+    let mut cfg = ServiceSettings::load();
+    cfg.enabled = false;
+    if let Err(e) = cfg.save() {
+        log::warn!("[flashasr] 托盘停止服务写入失败：{e}");
+    }
 }
 
 pub fn start() {
@@ -144,16 +199,65 @@ pub fn shutdown() {
     }
 }
 
+struct TrayItems {
+    mode_realtime: CheckMenuItem,
+    mode_flash: CheckMenuItem,
+    start_realtime: MenuItem,
+    start_flash: MenuItem,
+    stop_service: MenuItem,
+    pause: CheckMenuItem,
+}
+
 fn run() {
     let s = strings();
+    let cfg = ServiceSettings::load();
+    let running = SHARED.get().is_some();
+    let cur_mode = SHARED.get().map(|sh| sh.mode).unwrap_or(cfg.mode);
+
     let open = MenuItem::new(s.open, true, None);
-    let pause = CheckMenuItem::new(s.pause, SHARED.get().is_some(), false, None);
+    let mode_realtime = CheckMenuItem::new(
+        s.mode_realtime,
+        true,
+        cur_mode == ServiceMode::Realtime,
+        None,
+    );
+    let mode_flash = CheckMenuItem::new(s.mode_flash, true, cur_mode == ServiceMode::Flash, None);
+    let mode_sub = Submenu::new(s.mode_menu, true);
+    if let Err(e) = mode_sub.append_items(&[&mode_realtime, &mode_flash]) {
+        log::warn!("[flashasr] 托盘模式子菜单创建失败：{e}");
+        return;
+    }
+
+    let start_realtime = MenuItem::new(s.start_realtime, !running, None);
+    let start_flash = MenuItem::new(s.start_flash, !running, None);
+    let stop_service = MenuItem::new(s.stop_service, running, None);
+    let pause = CheckMenuItem::new(s.pause, running, false, None);
     let exit = MenuItem::new(s.exit, true, None);
+
     let menu = Menu::new();
-    if let Err(e) = menu.append_items(&[&open, &pause, &PredefinedMenuItem::separator(), &exit]) {
+    if let Err(e) = menu.append_items(&[
+        &open,
+        &PredefinedMenuItem::separator(),
+        &mode_sub,
+        &start_realtime,
+        &start_flash,
+        &stop_service,
+        &pause,
+        &PredefinedMenuItem::separator(),
+        &exit,
+    ]) {
         log::warn!("[flashasr] 托盘菜单创建失败：{e}");
         return;
     }
+    let items = TrayItems {
+        mode_realtime,
+        mode_flash,
+        start_realtime,
+        start_flash,
+        stop_service,
+        pause,
+    };
+
     let mut b = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -185,11 +289,31 @@ fn run() {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == *open.id() {
                 open_ui();
-            } else if ev.id == *pause.id() {
+            } else if ev.id == *items.mode_realtime.id() {
+                log::info!("[flashasr] 托盘选择服务模式：realtime");
+                apply_mode_setting(ServiceMode::Realtime, None);
+                refresh(&tray, &items, s);
+            } else if ev.id == *items.mode_flash.id() {
+                log::info!("[flashasr] 托盘选择服务模式：flash");
+                apply_mode_setting(ServiceMode::Flash, None);
+                refresh(&tray, &items, s);
+            } else if ev.id == *items.start_realtime.id() {
+                log::info!("[flashasr] 托盘以实时流式模式启动服务");
+                apply_mode_setting(ServiceMode::Realtime, Some(true));
+                refresh(&tray, &items, s);
+            } else if ev.id == *items.start_flash.id() {
+                log::info!("[flashasr] 托盘以极速转写模式启动服务");
+                apply_mode_setting(ServiceMode::Flash, Some(true));
+                refresh(&tray, &items, s);
+            } else if ev.id == *items.stop_service.id() {
+                log::info!("[flashasr] 托盘停止服务");
+                apply_stop_service();
+                refresh(&tray, &items, s);
+            } else if ev.id == *items.pause.id() {
                 if let Some(sh) = SHARED.get() {
-                    sh.set_paused(pause.is_checked());
+                    sh.set_paused(items.pause.is_checked());
                 }
-                refresh(&tray, &pause, s);
+                refresh(&tray, &items, s);
             } else if ev.id == *exit.id() {
                 log::info!("[flashasr] 托盘「退出」");
                 crate::asr_shared::control::GatewayInfo::remove();
@@ -207,19 +331,32 @@ fn run() {
             }
         }
         if msg.message == WM_TIMER {
-            refresh(&tray, &pause, s);
+            refresh(&tray, &items, s);
         }
     }
     drop(tray);
     DONE.store(true, Ordering::Release);
 }
 
-/// 刷新提示文字与「暂停」勾选（暂停也可能是管理界面经控制通道改的）。
-fn refresh(tray: &TrayIcon, pause: &CheckMenuItem, s: &Strings) {
+/// 刷新提示文字、服务模式勾选、启停项与「暂停」勾选（管理界面经控制通道/配置文件改的也会同步）。
+fn refresh(tray: &TrayIcon, items: &TrayItems, s: &Strings) {
     let shared = SHARED.get().map(|a| a.as_ref());
+    let running = shared.is_some();
+    let mode = shared
+        .map(|sh| sh.mode)
+        .unwrap_or_else(|| ServiceSettings::load().mode);
     let _ = tray.set_tooltip(Some(tooltip(s, shared)));
-    pause.set_enabled(shared.is_some());
-    pause.set_checked(shared.is_some_and(|sh| sh.status().paused));
+    items
+        .mode_realtime
+        .set_checked(mode == ServiceMode::Realtime);
+    items.mode_flash.set_checked(mode == ServiceMode::Flash);
+    items.start_realtime.set_enabled(!running);
+    items.start_flash.set_enabled(!running);
+    items.stop_service.set_enabled(running);
+    items.pause.set_enabled(running);
+    items
+        .pause
+        .set_checked(shared.is_some_and(|sh| sh.status().paused));
 }
 
 fn open_ui() {

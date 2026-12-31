@@ -90,45 +90,134 @@ pub enum Api {
     Status,
     /// `POST /v1/profile/voiceprint/reset`（FLASH-P2-05：重置调用方终端自己的声纹）
     VoiceprintReset,
+    /// `POST /v1/asr/flash`（Flash 极速转写：同步传入整段音频，返回文本与可选时间码）
+    FlashAsr,
+    /// `POST /v1/terminal/pair`（HTTP 版终端配对绑定，与 WS `pair-terminal` 对等）
+    PairTerminal,
+    /// `GET /v1/wordbook`（HTTP 版查询用户词库，与 WS `get-wordbook` 对等）
+    GetWordbook,
+    /// `PUT /v1/wordbook` 或 `POST /v1/wordbook`（HTTP 版更新用户词库，与 WS `update-wordbook` 对等）
+    UpdateWordbook,
 }
 
-/// 请求是本模块的 HTTP 接口 ⇒ `Some((接口, Authorization 里的 bearer key))`（没带 key ⇒ 第二元 `None`）；
-/// 不是 ⇒ `None`（按 WebSocket 处理）。查询串忽略。
-pub fn api_request(head: &[u8]) -> Option<(Api, Option<String>)> {
-    let text = std::str::from_utf8(head).ok()?;
+/// 解析后的 HTTP 请求头元数据（供 HTTP 接口处理器读取 Body 与鉴权）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpHead {
+    pub api: Api,
+    pub bearer_key: Option<String>,
+    pub content_type: String,
+    pub content_length: usize,
+    pub query: String,
+    /// 紧跟 `\r\n\r\n` 之后已被 `read_head` 预读进来的 Body 前缀字节。
+    pub body_prefix: Vec<u8>,
+}
+
+/// 请求是本模块的 HTTP 接口 ⇒ `Some(HttpHead)`；不是 ⇒ `None`（按 WebSocket 处理）。
+pub fn parse_http_head(head: &[u8]) -> Option<HttpHead> {
+    let sep = head.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let text = std::str::from_utf8(&head[..sep]).ok()?;
     let mut lines = text.split("\r\n");
     let mut first = lines.next()?.split_whitespace();
     let (method, target) = (first.next()?, first.next()?);
-    let path = target.split('?').next().unwrap_or(target);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let api = match (method.to_ascii_uppercase().as_str(), path) {
         ("GET", "/v1/status") => Api::Status,
         ("POST", "/v1/profile/voiceprint/reset") => Api::VoiceprintReset,
+        ("POST", "/v1/asr/flash") => Api::FlashAsr,
+        ("POST", "/v1/terminal/pair") => Api::PairTerminal,
+        ("GET", "/v1/wordbook") => Api::GetWordbook,
+        ("PUT", "/v1/wordbook") | ("POST", "/v1/wordbook") => Api::UpdateWordbook,
         _ => return None,
     };
-    let key = lines
-        .take_while(|l| !l.is_empty())
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, v)| {
-            let (scheme, key) = v.trim().split_once(' ')?;
-            scheme
-                .eq_ignore_ascii_case("bearer")
-                .then(|| key.trim().to_string())
-        });
-    Some((api, key))
+    let mut bearer_key = None;
+    let mut content_type = String::new();
+    let mut content_length = 0usize;
+    for l in lines {
+        if l.is_empty() {
+            break;
+        }
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("authorization") {
+            if let Some((scheme, key)) = v.split_once(' ') {
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    bearer_key = Some(key.trim().to_string());
+                }
+            }
+        } else if k.eq_ignore_ascii_case("content-type") {
+            content_type = v.to_string();
+        } else if k.eq_ignore_ascii_case("content-length") {
+            content_length = v.parse::<usize>().unwrap_or(0);
+        }
+    }
+    Some(HttpHead {
+        api,
+        bearer_key,
+        content_type,
+        content_length,
+        query: query.to_string(),
+        body_prefix: head[sep + 4..].to_vec(),
+    })
+}
+
+/// 兼容既有单测与快捷查询：仅返回 `(Api, Option<bearer_key>)`。
+#[allow(dead_code)]
+pub fn api_request(head: &[u8]) -> Option<(Api, Option<String>)> {
+    parse_http_head(head).map(|h| (h.api, h.bearer_key))
+}
+
+/// 按 `Content-Length` 读取完整 HTTP Body（拼接已预读的 `body_prefix`）；超出 `max_bytes` 立即拒绝。
+pub async fn read_http_body<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: &HttpHead,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if head.content_length > max_bytes {
+        return Err("PayloadTooLarge");
+    }
+    if head.content_length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut body = Vec::with_capacity(head.content_length.min(max_bytes));
+    let take = head.body_prefix.len().min(head.content_length);
+    body.extend_from_slice(&head.body_prefix[..take]);
+    let mut chunk = vec![0u8; 16 * 1024];
+    while body.len() < head.content_length {
+        let want = (head.content_length - body.len()).min(chunk.len());
+        let n = s
+            .read(&mut chunk[..want])
+            .await
+            .map_err(|_| "InvalidParameter")?;
+        if n == 0 {
+            return Err("InvalidParameter");
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok(body)
 }
 
 /// 状态内容（纯函数，便于单测）。
+#[allow(clippy::too_many_arguments)]
 pub fn status_body(
+    mode: crate::asr_shared::settings::ServiceMode,
     engine_online: bool,
     local_realtime_ready: bool,
+    flash_ready: bool,
     llm: bool,
     paused: bool,
     max_sessions: usize,
     active_sessions: usize,
 ) -> Value {
-    // 上限只在本地实时模型就绪时有意义（没就绪 ⇒ 0：此刻一路也开不了）。
-    let max_sessions = if engine_online && local_realtime_ready {
+    use crate::asr_shared::settings::ServiceMode;
+    let active_ready = match mode {
+        ServiceMode::Realtime => local_realtime_ready,
+        ServiceMode::Flash => flash_ready,
+    };
+    // 上限只在当前启动模式模型就绪时有意义（没就绪 ⇒ 0：此刻一路也开不了）。
+    let max_sessions = if engine_online && active_ready {
         max_sessions
     } else {
         0
@@ -137,8 +226,10 @@ pub fn status_body(
         "service": "flashasr",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL_VERSION,
+        "mode": mode.as_str(),
         "engine_online": engine_online,
         "local_realtime_ready": engine_online && local_realtime_ready,
+        "flash_ready": engine_online && flash_ready,
         "llm_configured": engine_online && llm,
         "paused": paused,
         "max_sessions": max_sessions,
@@ -175,6 +266,24 @@ mod tests {
             api_request(h),
             Some((Api::VoiceprintReset, Some("K".to_string())))
         );
+        let h = b"POST /v1/asr/flash HTTP/1.1\r\nAuthorization: Bearer FK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let parsed = parse_http_head(h).unwrap();
+        assert_eq!(parsed.api, Api::FlashAsr);
+        assert_eq!(parsed.bearer_key.as_deref(), Some("FK"));
+        assert_eq!(parsed.content_length, 2);
+        assert_eq!(parsed.body_prefix, b"{}");
+        assert_eq!(
+            api_request(b"POST /v1/terminal/pair HTTP/1.1\r\nAuthorization: Bearer K\r\n\r\n"),
+            Some((Api::PairTerminal, Some("K".to_string())))
+        );
+        assert_eq!(
+            api_request(b"GET /v1/wordbook?user_id=u1 HTTP/1.1\r\nAuthorization: Bearer K\r\n\r\n"),
+            Some((Api::GetWordbook, Some("K".to_string())))
+        );
+        assert_eq!(
+            api_request(b"PUT /v1/wordbook HTTP/1.1\r\nAuthorization: Bearer K\r\n\r\n"),
+            Some((Api::UpdateWordbook, Some("K".to_string())))
+        );
         let h = b"GET /api-ws/v1/inference HTTP/1.1\r\nUpgrade: websocket\r\n\r\n";
         assert_eq!(api_request(h), None, "WebSocket 升级不归这里");
         assert_eq!(api_request(b"POST /v1/status HTTP/1.1\r\n\r\n"), None);
@@ -187,19 +296,29 @@ mod tests {
 
     #[test]
     fn body_hides_engine_details_when_offline() {
-        let b = status_body(false, true, true, false, 8, 0);
+        use crate::asr_shared::settings::ServiceMode;
+        let b = status_body(ServiceMode::Realtime, false, true, false, true, false, 8, 0);
+        assert_eq!(b["mode"], "realtime");
         assert_eq!(b["engine_online"], false);
         assert_eq!(b["local_realtime_ready"], false, "引擎不在线时不报就绪");
+        assert_eq!(b["flash_ready"], false);
         assert_eq!(b["llm_configured"], false);
         assert_eq!(b["max_sessions"], 0, "引擎不在线 ⇒ 一路也开不了");
         assert_eq!(b["free_sessions"], 0);
-        let b = status_body(true, true, false, true, 8, 3);
+        let b = status_body(ServiceMode::Realtime, true, true, false, false, true, 8, 3);
         assert_eq!(b["local_realtime_ready"], true);
+        assert_eq!(b["flash_ready"], false);
         assert_eq!(b["paused"], true);
         assert_eq!(b["max_sessions"], 8);
         assert_eq!(b["active_sessions"], 3);
         assert_eq!(b["free_sessions"], 5);
-        let b = status_body(true, true, false, false, 2, 3);
+        let b = status_body(ServiceMode::Flash, true, false, true, true, false, 4, 1);
+        assert_eq!(b["mode"], "flash");
+        assert_eq!(b["local_realtime_ready"], false);
+        assert_eq!(b["flash_ready"], true);
+        assert_eq!(b["max_sessions"], 4);
+        assert_eq!(b["free_sessions"], 3);
+        let b = status_body(ServiceMode::Realtime, true, true, false, false, false, 2, 3);
         assert_eq!(b["free_sessions"], 0, "超出上限不出负数");
         assert_eq!(b["protocol"], PROTOCOL_VERSION);
     }

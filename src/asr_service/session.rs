@@ -28,7 +28,7 @@ use crate::{AccInput, PipelineEvent};
 pub(crate) const ERR_INTERNAL: &str = "internal";
 
 /// USER-DIM：将服务端按 `user_id` 存的用户+系统词库与请求附带 `vocabulary` 去重合并（服务端高频词在前）。
-fn merge_user_vocabulary(user_id: &str, req_vocab: &[String]) -> Vec<String> {
+pub(super) fn merge_user_vocabulary(user_id: &str, req_vocab: &[String]) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let uid = user_id.trim();
     if !uid.is_empty() {
@@ -58,7 +58,7 @@ fn merge_user_vocabulary(user_id: &str, req_vocab: &[String]) -> Vec<String> {
 /// 终端词表（去重保序）⇒ 精解注入串。
 ///
 /// USER-DIM：词库按 `user_id` 存储在服务端，并与请求附带 `vocabulary` 去重合并后注入精解。
-fn session_terms(vocabulary: &[String]) -> Option<String> {
+pub(super) fn session_terms(vocabulary: &[String]) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
     for v in vocabulary {
         let v = v.trim();
@@ -74,7 +74,7 @@ fn session_terms(vocabulary: &[String]) -> Option<String> {
 const WHOLE_ALIGN_MAX_SECS: f32 = 30.0;
 
 /// S9：逐字时间（`None` 补估算，`hi` = 末尾估算上限秒）⇒ 阿里格式逐词。
-fn result_words(text: &str, times: &[Option<CharTime>], hi: f32) -> Vec<ResultWord> {
+pub(super) fn result_words(text: &str, times: &[Option<CharTime>], hi: f32) -> Vec<ResultWord> {
     let filled = char_times::fill_missing(times, 0.0, hi);
     char_times::group_words(text, &filled)
         .into_iter()
@@ -165,7 +165,16 @@ pub(crate) fn run_remote_session(
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<PipelineEvent>();
     let (acc_tx, acc_rx) = crossbeam_channel::bounded::<AccInput>(64);
     // `PreviewModel` 是 Sync 包装（裸 recognizer 引用不能跨线程）；进线程后再取内部引用。
-    let preview: &transcription::PreviewModel = &engines.preview;
+    let Some(preview) = engines.preview.as_deref() else {
+        log::error!("[ASR-SERVER-491] realtime session called without preview model");
+        return RemoteOutcome {
+            end: EndPayload {
+                error: "mode_mismatch".into(),
+                ..Default::default()
+            },
+            text: String::new(),
+        };
+    };
 
     let mut composer = RemoteComposer::default();
     // S9：派发片录音位置（预览线程派发前登记，本线程换算精解时间时读）。
@@ -442,6 +451,7 @@ pub(crate) fn run_remote_session(
         wordbook_hits: hits,
         learn_suggestions: extras.learn_suggestions.clone(),
         optimization_skipped: extras.optimization_skipped.to_string(),
+        ..Default::default()
     });
     // USER-DIM：终稿发出后在后台更新该用户的服务端词频计数，并由服务端按现有机制自动观察/晋升系统词条。
     if !params.user_id.trim().is_empty() {
@@ -477,13 +487,14 @@ pub(crate) fn run_remote_session(
             audio_secs: pcm.len() as f32 / 16000.0,
             chars,
             speech_ms,
+            ..Default::default()
         },
         text,
     }
 }
 
 /// FLASH-P2-05：终端词表里出现在终稿中的词（去重保序，空白忽略）。终端拿去记词库命中。
-fn wordbook_hits(vocabulary: &[String], text: &str) -> Vec<String> {
+pub(super) fn wordbook_hits(vocabulary: &[String], text: &str) -> Vec<String> {
     let mut hits: Vec<String> = Vec::new();
     for v in vocabulary {
         let v = v.trim();
@@ -536,6 +547,7 @@ fn whole_fallback_times(
 }
 
 /// 一路远程会话的结果：`end` 回网关（含已算好的 `speech_ms`）；终稿文本留给统计（S5）。
+#[derive(Default)]
 pub(crate) struct RemoteOutcome {
     pub end: EndPayload,
     pub text: String,

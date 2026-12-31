@@ -95,12 +95,24 @@ fn init_logging(debug: bool) {
 
 /// 前台交给引擎的 IPC 口令（环境变量，不上命令行；读完即清）。
 const TOKEN_ENV: &str = "FLASHASR_TOKEN";
+/// 前台交给引擎的服务运行模式（`realtime` / `flash`，缺省 `realtime`）。
+const MODE_ENV: &str = "FLASHASR_MODE";
 /// 引擎告诉前台 IPC 端点的那一行（标准输出第一行）。
 const ENDPOINT_PREFIX: &str = "FLASHASR_ENDPOINT ";
 /// FLASH-P2-04：引擎状态行（标准输出，JSON），前台据此回 `/v1/status`。
 const STATUS_PREFIX: &str = "FLASHASR_STATUS ";
 
-/// FLASH-P2b-01：本地实时模型加载结果 `(已加载, 失败原因)`（重载配置后重报状态要带上它）。
+/// 当前引擎启动模式（进程生命周期内二选一，不可变）。
+static ENGINE_MODE: std::sync::OnceLock<asr_shared::settings::ServiceMode> =
+    std::sync::OnceLock::new();
+
+fn current_mode() -> asr_shared::settings::ServiceMode {
+    *ENGINE_MODE
+        .get()
+        .unwrap_or(&asr_shared::settings::ServiceMode::Realtime)
+}
+
+/// FLASH-P2b-01：模型加载结果 `(已加载, 失败原因)`（重载配置后重报状态要带上它）。
 static LOCAL_STATE: Mutex<(bool, String)> = Mutex::new((false, String::new()));
 
 /// 同时识别路数上限（`/v1/status` `max_sessions`）：模型加载完时按空闲显存算一次
@@ -114,15 +126,18 @@ fn llm_configured(config: &AppConfig) -> bool {
         && !config.llm.api_key.trim().is_empty()
 }
 
-/// 向前台报一次状态：本地实时模型是否加载完（失败则带原因）、服务端是否配好大模型（输出优化 / 大模型翻译可用）。
+/// 向前台报一次状态：当前模式模型是否加载完（失败则带原因）、服务端是否配好大模型（输出优化 / 大模型翻译可用）。
 fn report_status(llm: bool) {
+    use asr_shared::settings::ServiceMode;
     use std::io::Write;
-    let (local_realtime, load_error) = LOCAL_STATE
+    let (loaded, load_error) = LOCAL_STATE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    let mode = current_mode();
     let line = serde_json::json!({
-        "local_realtime": local_realtime,
+        "local_realtime": mode == ServiceMode::Realtime && loaded,
+        "flash": mode == ServiceMode::Flash && loaded,
         "llm": llm,
         "load_error": load_error,
         "max_sessions": MAX_SESSIONS.load(Ordering::Relaxed),
@@ -200,16 +215,60 @@ fn load_local_realtime(config: AppConfig) {
     }
 }
 
+/// 加载 Flash 极速转写模型（仅 1.7B 精解 + 0.6B 对齐器；跳过 SenseVoice 与声纹模型），然后常驻。
+fn load_flash_mode(config: AppConfig) {
+    report_status(llm_configured(&config));
+    let model_dir = transcription::model_dir();
+    let t0 = std::time::Instant::now();
+    let _acc = match transcription::load_flash_engines(&model_dir) {
+        Ok(acc) => {
+            log::info!(
+                "[flashasr] flash mode engines loaded in {:.1}s ({})",
+                t0.elapsed().as_secs_f32(),
+                model_dir.display()
+            );
+            let max = acc.remote_capacity();
+            MAX_SESSIONS.store(max, Ordering::Relaxed);
+            log::info!("[flashasr] flash max concurrent sessions: {max}");
+            set_local_state(true, String::new());
+            report_status(llm_configured(&config));
+            acc
+        }
+        Err(e) => {
+            log::error!(
+                "[flashasr] flash mode engines failed to load from {}: {e:#}",
+                model_dir.display()
+            );
+            set_local_state(false, format!("{e:#}"));
+            report_status(llm_configured(&config));
+            return;
+        }
+    };
+    loop {
+        std::thread::park();
+    }
+}
+
 /// FLASH-P2-01：引擎由前台 `flashasr` 拉起：
 /// 1. 先开本机 IPC（口令来自前台），把端点写到标准输出第一行 ⇒ 前台据此连接；
-/// 2. 后台加载模型（加载完之前会话回 `not_ready`，前台不必等）；
+/// 2. 后台按 `FLASHASR_MODE`（`realtime` / `flash`）二选一加载模型（加载完之前会话回 `not_ready`）；
 /// 3. 标准输入是前台握着的管道 —— 读到 EOF（前台退出 / 崩溃）⇒ 引擎随之退出，不留孤儿进程。
 fn main() {
+    use asr_shared::settings::ServiceMode;
     // 进程级 rustls ring provider（任何 TLS 使用之前；重复安装返回 Err 属正常）。
     let _ = rustls::crypto::ring::default_provider().install_default();
     let debug = std::env::args().any(|a| a == "-debug" || a == "--debug");
     init_logging(debug);
-    log::info!("flashasr-engine {} starting", env!("CARGO_PKG_VERSION"));
+    let mode = std::env::var(MODE_ENV)
+        .ok()
+        .and_then(|v| ServiceMode::parse(&v))
+        .unwrap_or(ServiceMode::Realtime);
+    let _ = ENGINE_MODE.set(mode);
+    log::info!(
+        "flashasr-engine {} starting (mode={})",
+        env!("CARGO_PKG_VERSION"),
+        mode.as_str()
+    );
 
     let Ok(token) = std::env::var(TOKEN_ENV) else {
         log::error!(
@@ -220,7 +279,7 @@ fn main() {
     std::env::remove_var(TOKEN_ENV);
 
     let runtime_config = Arc::new(RwLock::new(AppConfig::load().unwrap_or_default()));
-    let svc = match asr_service::AsrService::start(Arc::clone(&runtime_config), token) {
+    let svc = match asr_service::AsrService::start(Arc::clone(&runtime_config), token, mode) {
         Ok(s) => s,
         Err(e) => {
             log::error!("[flashasr] IPC start failed: {e}");
@@ -242,7 +301,10 @@ fn main() {
     let config = clone_runtime_config(&runtime_config);
     if let Err(e) = std::thread::Builder::new()
         .name("engine-load".into())
-        .spawn(move || load_local_realtime(config))
+        .spawn(move || match mode {
+            ServiceMode::Realtime => load_local_realtime(config),
+            ServiceMode::Flash => load_flash_mode(config),
+        })
     {
         log::error!("[flashasr] model loader thread failed: {e}");
     }

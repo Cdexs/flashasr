@@ -23,8 +23,10 @@ mod transport;
 #[path = "../wordbook/mod.rs"]
 mod wordbook;
 
+mod audio;
 mod core_link;
 mod ctl;
+mod flash_http;
 mod local_pair;
 mod status;
 mod tls;
@@ -174,23 +176,25 @@ fn ensure_service_enabled_by_default() {
     }
 }
 
-/// 设置里的总开关 / 端口改了 ⇒ 本进程重启自己（新实例等旧实例退出后接锁；引擎随旧实例的标准输入断开而退出）。
-/// 端口要重新监听、配对信息里的地址要换，整体重来最不易出错；这类改动很少发生。
-fn watch_settings(start: (bool, u16)) {
+/// 设置里的总开关 / 端口 / 运行模式改了 ⇒ 本进程重启自己（新实例等旧实例退出后接锁；引擎随旧实例的标准输入断开而退出）。
+/// 端口要重新监听、配对信息里的地址要换、引擎按模式二选一加载，整体重来最不易出错；这类改动很少发生。
+fn watch_settings(start: (bool, u16, asr_shared::settings::ServiceMode)) {
     let spawn = std::thread::Builder::new()
         .name("settings-watch".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
             let s = ServiceSettings::load();
-            if (s.enabled, s.port) == start {
+            if (s.enabled, s.port, s.mode) == start {
                 continue;
             }
             log::info!(
-                "[flashasr] 设置已改（开关 {} ⇒ {}，端口 {} ⇒ {}），重启服务",
+                "[flashasr] 设置已改（开关 {} ⇒ {}，端口 {} ⇒ {}，模式 {} ⇒ {}），重启服务",
                 start.0,
                 s.enabled,
                 start.1,
-                s.port
+                s.port,
+                start.2.as_str(),
+                s.mode.as_str(),
             );
             let relaunch = std::env::current_exe().and_then(|exe| spawn_relaunch(&exe));
             if let Err(e) = relaunch {
@@ -285,7 +289,7 @@ fn main() {
     log::info!("flashasr {} starting", env!("CARGO_PKG_VERSION"));
     ensure_service_enabled_by_default();
     let settings = ServiceSettings::load();
-    watch_settings((settings.enabled, settings.port));
+    watch_settings((settings.enabled, settings.port, settings.mode));
     // FLASH-P2b-02：托盘在总开关关着时也要在（否则用户没有入口打开管理界面）；服务起来后再挂上状态。
     #[cfg(target_os = "windows")]
     tray::start();
@@ -311,13 +315,16 @@ const BIND_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 fn run(settings: ServiceSettings, retry_bind: bool) -> std::io::Result<()> {
     let (tls, fp) = tls::load_or_create()?;
-    log::info!("[flashasr] 证书指纹 {fp}");
+    log::info!(
+        "[flashasr] 证书指纹 {fp}（mode={}）",
+        settings.mode.as_str()
+    );
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     // 先绑定端口，确认端口可用后再拉起引擎（避免端口冲突时白白拉起引擎又瞬间断开杀死它）。
     let listeners = rt.block_on(bind_listeners(settings.port, retry_bind))?;
-    let link = core_link::CoreLink::start()?;
+    let link = core_link::CoreLink::start(settings.mode)?;
     let shared = Arc::new(ws::Shared::new(link, settings.port, settings.mode, fp));
     shared.prune();
     // FLASH-P2-06：本机输入法自动发现用的配对文件。

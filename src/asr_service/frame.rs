@@ -200,6 +200,15 @@ pub(crate) struct OpenParams {
     /// 关 ⇒ 回落既有保守规则；开 ⇒ 启用 `disfluency` A+B 增强管线。
     #[serde(default)]
     pub enhanced_disfluency: bool,
+    /// Flash 极速转写模式标识（`true` = 整段音频同步识别；`false` = 实时流式）。
+    #[serde(default)]
+    pub flash: bool,
+    /// 可选语种提示（Flash 模式 `asr_options.language`，如 `zh`/`en`/`ja`/`ko`；空 = 自动检测）。
+    #[serde(default)]
+    pub language: String,
+    /// 可选上下文提示文本（Flash 模式 `asr_options.context` / `system` 文本）。
+    #[serde(default)]
+    pub context: String,
 }
 
 /// FLASH-P2-05：终端带来的场景（帧与网关共用，不依赖 `scene` 模块；内核换算成 `SceneContext`）。
@@ -237,6 +246,9 @@ impl Default for OpenParams {
             scene: None,
             word_times: true,
             enhanced_disfluency: false,
+            flash: false,
+            language: String::new(),
+            context: String::new(),
         }
     }
 }
@@ -246,6 +258,17 @@ impl Default for OpenParams {
 pub(crate) struct TranslationPayload {
     pub lang: String,
     pub text: String,
+}
+
+/// Flash 模式分段结果（含分段起止毫秒与可选逐词时间码）。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub(crate) struct FlashSentence {
+    pub sentence_id: usize,
+    pub begin_time: i64,
+    pub end_time: i64,
+    pub text: String,
+    #[serde(default)]
+    pub words: Vec<ResultWord>,
 }
 
 /// `Result` 帧内容。`text` 恒为**本会话至今的完整文本**（不是增量），终端整段替换显示即可。
@@ -273,6 +296,12 @@ pub(crate) struct ResultPayload {
     /// FLASH-P2-05（终稿）：要了输出优化但没做成的原因：`llm_not_configured` / `llm_failed`；做成或没要 ⇒ 空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub optimization_skipped: String,
+    /// Flash 模式识别出的语种（`zh`/`en`/`ja`/`ko`，未知为空）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub language: String,
+    /// Flash 模式分段结果（每段起止毫秒 + 文本 + 可选逐词时间码）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sentences: Vec<FlashSentence>,
 }
 
 /// S9：一个词（阿里 `sentence.words[]` 同形）+ 时间来源。时间为毫秒，相对本会话第一帧音频。
@@ -290,8 +319,8 @@ pub(crate) struct ResultWord {
 /// `End` 帧内容。`error` 为空 = 正常结束。
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct EndPayload {
-    /// 机器可读错误码：`not_ready`（本机未加载本地实时模型）/ `capacity`（推理通道已满）/
-    /// `bad_request` / `internal`。
+    /// 机器可读错误码：`not_ready`（模型未加载）/ `mode_mismatch`（服务模式不匹配）/
+    /// `capacity`（推理通道已满）/ `bad_request` / `internal`。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
     /// 本会话收到的音频秒数（统计用，S5）。
@@ -303,6 +332,12 @@ pub(crate) struct EndPayload {
     /// FLASH-P2-05：有效语音毫秒数（VAD 去静音；VAD 不可用 ⇒ 整段长度）。终端记使用统计用。
     #[serde(default)]
     pub speech_ms: u64,
+    /// Flash 模式精解累计耗时（毫秒）。
+    #[serde(default)]
+    pub decode_ms: u64,
+    /// Flash 模式强制对齐累计耗时（毫秒；`word_times=false` 时为 0）。
+    #[serde(default)]
+    pub align_ms: u64,
 }
 
 #[cfg(test)]

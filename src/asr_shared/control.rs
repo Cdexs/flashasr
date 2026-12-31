@@ -55,9 +55,10 @@ pub struct Status {
     pub fingerprint: String,
     /// 在线终端（同一终端多条连接只算一条，取最早登录）。
     pub online: Vec<Online>,
-    /// FLASH-P2b-01：引擎在线、本地实时模型就绪、大模型已配好（开关开且地址与 key 都填了）。
+    /// FLASH-P2b-01：引擎在线、本地实时模型就绪、Flash 极速模型就绪、大模型已配好（开关开且地址与 key 都填了）。
     pub engine_online: bool,
     pub local_realtime_ready: bool,
+    pub flash_ready: bool,
     pub llm_configured: bool,
     /// FLASH-P2b-01：本地实时模型加载失败的原因（空 = 没失败）。
     pub load_error: String,
