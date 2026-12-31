@@ -28,8 +28,9 @@ const RESPAWN_DELAY: Duration = Duration::from_secs(5);
 const ENGINE_EXE: &str = "flashasr-engine.exe";
 #[cfg(not(target_os = "windows"))]
 const ENGINE_EXE: &str = "flashasr-engine";
-/// 与引擎约定（见 `src/engine/main.rs`）：口令环境变量、标准输出第一行的端点前缀。
+/// 与引擎约定（见 `src/engine/main.rs`）：口令环境变量、运行模式环境变量、标准输出第一行的端点前缀。
 const TOKEN_ENV: &str = "FLASHASR_TOKEN";
+const MODE_ENV: &str = "FLASHASR_MODE";
 const ENDPOINT_PREFIX: &str = "FLASHASR_ENDPOINT ";
 /// FLASH-P2-04：引擎状态行前缀（之后每行一个 JSON，见引擎 `report_status`）。
 const STATUS_PREFIX: &str = "FLASHASR_STATUS ";
@@ -40,10 +41,13 @@ pub struct EngineStatus {
     /// 本地实时模型已加载完、可识别。
     #[serde(default)]
     pub local_realtime: bool,
+    /// Flash 极速转写模型已加载完、可识别。
+    #[serde(default)]
+    pub flash: bool,
     /// 服务端开了大模型（输出优化 / 大模型翻译可用）。
     #[serde(default)]
     pub llm: bool,
-    /// FLASH-P2b-01：本地实时模型加载失败的原因（空 = 没失败：加载中或已加载）。
+    /// FLASH-P2b-01：模型加载失败的原因（空 = 没失败：加载中或已加载）。
     #[serde(default)]
     pub load_error: String,
     /// 同时识别路数上限（引擎模型加载完时按空闲显存算；未加载 / 旧引擎 ⇒ 0）。
@@ -73,8 +77,9 @@ pub struct CoreLink {
 }
 
 impl CoreLink {
-    /// 起看护线程：拉起引擎、连接，掉线重拉。立即返回（引擎上线前新会话回 `not_ready`）。
-    pub fn start() -> io::Result<Self> {
+    /// 起看护线程：按 `mode`（`realtime` / `flash`）拉起引擎、连接，掉线重拉。
+    /// 立即返回（引擎上线前新会话回 `not_ready`）。
+    pub fn start(mode: crate::asr_shared::settings::ServiceMode) -> io::Result<Self> {
         let exe = std::env::current_exe()?
             .parent()
             .map(|d| d.join(ENGINE_EXE))
@@ -89,7 +94,7 @@ impl CoreLink {
         std::thread::Builder::new()
             .name("engine-supervisor".into())
             .spawn(move || loop {
-                match run_engine_once(&exe, &i2) {
+                match run_engine_once(&exe, mode, &i2) {
                     Ok(()) => {
                         log::warn!("[flashasr] 引擎已断开，{}s 后重启", RESPAWN_DELAY.as_secs())
                     }
@@ -188,7 +193,11 @@ fn fail_all(inner: &Inner, error: &str) {
 }
 
 /// 拉起一次引擎并服务到它断开为止。返回 = 引擎已不在（调用方负责清会话、延时重拉）。
-fn run_engine_once(exe: &PathBuf, inner: &Arc<Inner>) -> io::Result<()> {
+fn run_engine_once(
+    exe: &PathBuf,
+    mode: crate::asr_shared::settings::ServiceMode,
+    inner: &Arc<Inner>,
+) -> io::Result<()> {
     let token = new_token()?;
     let mut cmd = Command::new(exe);
     for a in std::env::args().skip(1) {
@@ -197,6 +206,7 @@ fn run_engine_once(exe: &PathBuf, inner: &Arc<Inner>) -> io::Result<()> {
         }
     }
     cmd.env(TOKEN_ENV, &token)
+        .env(MODE_ENV, mode.as_str())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -207,7 +217,11 @@ fn run_engine_once(exe: &PathBuf, inner: &Arc<Inner>) -> io::Result<()> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn()?;
-    log::info!("[flashasr] 引擎已拉起（pid {}）", child.id());
+    log::info!(
+        "[flashasr] 引擎已拉起（pid {}，mode={}）",
+        child.id(),
+        mode.as_str()
+    );
     let r = serve_engine(&mut child, &token, inner);
     // 不在线了：先撤写队列、清状态，再结束子进程（它若还活着，标准输入随 Child 一起关闭也会让它退出）。
     *lock(&inner.tx) = None;

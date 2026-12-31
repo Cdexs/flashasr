@@ -156,7 +156,7 @@ pub fn server_overview() -> Result<Overview, String> {
         running: s.is_some(),
         paused: s.is_some_and(|s| s.paused),
         engine_online: s.is_some_and(|s| s.engine_online),
-        local_realtime_ready: s.is_some_and(|s| s.local_realtime_ready),
+        local_realtime_ready: s.is_some_and(|s| s.local_realtime_ready || s.flash_ready),
         llm_configured: s.is_some_and(|s| s.llm_configured),
         load_error: s.map(|s| s.load_error.clone()).unwrap_or_default(),
         model_dir: asr_shared::data_dir().join("models").display().to_string(),
@@ -301,8 +301,8 @@ pub fn server_set_mode(mode: String) -> Result<Overview, String> {
 }
 
 pub fn set_mode(mode: &str) -> Result<Overview, String> {
-    let target_mode = asr_shared::settings::ServiceMode::parse(mode)
-        .ok_or_else(|| "invalid_mode".to_string())?;
+    let target_mode =
+        asr_shared::settings::ServiceMode::parse(mode).ok_or_else(|| "invalid_mode".to_string())?;
 
     // 运行状态强制拦截：服务在运行、启动中或 enabled 处于开启状态时严禁切换
     if status().is_some() || ServiceSettings::load().enabled {

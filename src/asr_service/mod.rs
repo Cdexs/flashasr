@@ -11,6 +11,7 @@
 //!   超了回 `capacity`。
 
 mod compose;
+mod flash;
 mod frame;
 mod session;
 mod stats;
@@ -25,16 +26,18 @@ use std::thread::JoinHandle;
 
 use frame::{EndPayload, Frame, Kind, OpenParams};
 
+use crate::asr_shared::settings::ServiceMode;
 use crate::config::AppConfig;
 use crate::transcription;
 
 /// 远程会话结束错误码。
 const ERR_NOT_READY: &str = "not_ready";
+const ERR_MODE_MISMATCH: &str = "mode_mismatch";
 const ERR_CAPACITY: &str = "capacity";
 const ERR_BAD_REQUEST: &str = "bad_request";
 
-/// 每路会话的音频缓冲（100ms 一帧 ⇒ 约 25s）。满了说明会话卡住，丢帧并记日志，不拖累其他会话。
-const AUDIO_QUEUE: usize = 256;
+/// 每路会话的音频缓冲（100ms 一帧 ⇒ 约 25s；Flash 模式单次大音频可达 5 分钟，放宽至 512 帧）。
+const AUDIO_QUEUE: usize = 512;
 
 /// 运行中的识别服务（内核侧）。`stop` 或 drop 时结束：断开网关、取消所有远程会话。
 pub(crate) struct AsrService {
@@ -44,10 +47,11 @@ pub(crate) struct AsrService {
 }
 
 impl AsrService {
-    /// 启动 IPC 服务。`token` = 拉起网关时下发给它的口令（网关首帧须带上）。
+    /// 启动 IPC 服务。`token` = 拉起网关时下发给它的口令（网关首帧须带上）；`mode` = 进程唯一启动模式。
     pub(crate) fn start(
         runtime_config: Arc<RwLock<AppConfig>>,
         token: String,
+        mode: ServiceMode,
     ) -> std::io::Result<Self> {
         let listener = Arc::new(transport::Listener::bind(token)?);
         let stop = Arc::new(AtomicBool::new(false));
@@ -55,11 +59,12 @@ impl AsrService {
             let (listener, stop) = (Arc::clone(&listener), Arc::clone(&stop));
             std::thread::Builder::new()
                 .name("asr-ipc".into())
-                .spawn(move || serve_forever(&listener, &stop, &runtime_config))?
+                .spawn(move || serve_forever(&listener, &stop, &runtime_config, mode))?
         };
         log::info!(
-            "[ASR-SERVER-491] IPC service listening: {}",
-            listener.endpoint()
+            "[ASR-SERVER-491] IPC service listening: {} (mode={})",
+            listener.endpoint(),
+            mode.as_str()
         );
         Ok(Self {
             stop,
@@ -96,12 +101,13 @@ fn serve_forever(
     listener: &transport::Listener,
     stop: &AtomicBool,
     runtime_config: &Arc<RwLock<AppConfig>>,
+    mode: ServiceMode,
 ) {
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok(conn) if !stop.load(Ordering::Acquire) => {
                 log::info!("[ASR-SERVER-491] gateway connected");
-                serve_conn(conn, runtime_config);
+                serve_conn(conn, runtime_config, mode);
                 log::info!("[ASR-SERVER-491] gateway disconnected");
             }
             Ok(_) => {}
@@ -149,7 +155,7 @@ struct Live {
 }
 
 /// 一条网关连接：读线程（本线程）按会话号分发帧；每路会话一个线程。连接断开 ⇒ 取消全部会话。
-fn serve_conn(conn: transport::Conn, runtime_config: &Arc<RwLock<AppConfig>>) {
+fn serve_conn(conn: transport::Conn, runtime_config: &Arc<RwLock<AppConfig>>, mode: ServiceMode) {
     let transport::Conn { mut reader, writer } = conn;
     let writer: Writer = Arc::new(Mutex::new(writer));
     // 先建后删：会话线程在下面 join 完才轮到它 drop（drop 时补记仍在线终端的退出时间）。
@@ -185,6 +191,7 @@ fn serve_conn(conn: transport::Conn, runtime_config: &Arc<RwLock<AppConfig>>) {
                     live.len(),
                     &writer,
                     runtime_config,
+                    mode,
                     stats.sender(),
                 ) {
                     Ok(s) => {
@@ -227,6 +234,10 @@ fn serve_conn(conn: transport::Conn, runtime_config: &Arc<RwLock<AppConfig>>) {
             Kind::Logout => stats.send(stats::StatsOp::Logout { conn: f.session }),
             // FLASH-P2-05：终端要求重置自己的声纹 ⇒ 丢掉内存里那份 + 删档（之后从零重新累积）。
             Kind::ResetVoiceprint => {
+                if mode == ServiceMode::Flash {
+                    log::info!("[flashasr] ignore voiceprint reset in flash mode");
+                    continue;
+                }
                 let id = String::from_utf8_lossy(&f.body).into_owned();
                 if let Some(owner) = transcription::speaker::VpOwner::terminal(&id) {
                     transcription::speaker::finish_terminal_voiceprint(&owner, false);
@@ -252,23 +263,37 @@ fn serve_conn(conn: transport::Conn, runtime_config: &Arc<RwLock<AppConfig>>) {
     }
 }
 
-/// 开一路远程会话：查模型就绪 → 查容量 → 开推理通道 → 起会话线程。失败返回错误码。
+/// 开一路远程会话：先校验模式互斥 → 查模型就绪 → 查容量 → 开推理通道 → 起会话线程。失败返回错误码。
 fn open_session(
     id: u64,
     params: OpenParams,
     active: usize,
     writer: &Writer,
     runtime_config: &Arc<RwLock<AppConfig>>,
+    mode: ServiceMode,
     stats_tx: Option<crossbeam_channel::Sender<stats::StatsOp>>,
 ) -> Result<Live, &'static str> {
+    match (mode, params.flash) {
+        (ServiceMode::Realtime, true) | (ServiceMode::Flash, false) => {
+            log::warn!(
+                "[ASR-SERVER-491] mode mismatch: engine={} request_flash={}",
+                mode.as_str(),
+                params.flash
+            );
+            return Err(ERR_MODE_MISMATCH);
+        }
+        _ => {}
+    }
     let engines = transcription::remote_engines().ok_or(ERR_NOT_READY)?;
     // 空闲显存是「此刻」的：已开的通道已经占掉了，故直接看还能不能再开一路。
     if active >= transcription::AccEngine::SLOT_MAX || engines.acc.max_remote_slots() == 0 {
         log::warn!("[ASR-SERVER-491] remote capacity reached (active={active})");
         return Err(ERR_CAPACITY);
     }
-    // FLASH-P0-511 / USER-DIM：声纹优先按用户 ID 归属（跨终端共享），未带 user_id 时退回终端编号。
-    let vp_owner_id = if !params.user_id.trim().is_empty() {
+    // Flash 模式不启用声纹；Realtime 模式按 user_id（或 terminal_id）归属声纹。
+    let vp_owner_id = if mode == ServiceMode::Flash {
+        ""
+    } else if !params.user_id.trim().is_empty() {
         params.user_id.trim()
     } else {
         params.terminal_id.trim()
@@ -288,31 +313,48 @@ fn open_session(
             .name(format!("asr-remote-{id}"))
             .spawn(move || {
                 log::info!(
-                    "[ASR-SERVER-491] remote session {id} open: user={} device={} name={}",
+                    "[ASR-SERVER-491] remote session {id} open: mode={} user={} device={} name={}",
+                    mode.as_str(),
                     params.user_id,
                     params.device_id,
                     params.device_name
                 );
-                // 每路会话自己一份 VAD（几十 ms；不碰本机的进程级缓存）。
-                let vad = transcription::VadSegmenter::try_new_for_local_silence(
-                    &transcription::model_dir(),
-                );
                 let cancelled = Arc::clone(&cancel);
-                let out = session::run_remote_session(
-                    &engines,
-                    &slot,
-                    vad.as_ref(),
-                    &config,
-                    &params,
-                    audio_rx,
-                    cancel,
-                    &translate_at_finish,
-                    |r| send(&writer, &Frame::json(Kind::Result, id, &r)),
-                );
-                let vp_owner = slot.voiceprint_owner().cloned();
+                let out = match mode {
+                    ServiceMode::Realtime => {
+                        // 每路会话自己一份 VAD（几十 ms；不碰本机的进程级缓存）。
+                        let vad = transcription::VadSegmenter::try_new_for_local_silence(
+                            &transcription::model_dir(),
+                        );
+                        session::run_remote_session(
+                            &engines,
+                            &slot,
+                            vad.as_ref(),
+                            &config,
+                            &params,
+                            audio_rx,
+                            cancel,
+                            &translate_at_finish,
+                            |r| send(&writer, &Frame::json(Kind::Result, id, &r)),
+                        )
+                    }
+                    ServiceMode::Flash => {
+                        let vad = transcription::VadSegmenter::try_new(&transcription::model_dir());
+                        flash::run_flash_session(
+                            &slot,
+                            vad.as_ref(),
+                            &config,
+                            &params,
+                            audio_rx,
+                            cancel,
+                            |r| send(&writer, &Frame::json(Kind::Result, id, &r)),
+                        )
+                    }
+                };
+                let vp_owner = (mode == ServiceMode::Realtime)
+                    .then(|| slot.voiceprint_owner().cloned())
+                    .flatten();
                 let completed = !cancelled.load(Ordering::Acquire) && out.end.error.is_empty();
-                // 取消/吊销的声纹内存清理零磁盘 I/O，在发 End 前完成避免立刻重开竞争；
-                // 推理通道（约 73MB）先释放再回网关，保证下一段会话立即可用。
                 if !completed {
                     if let Some(owner) = vp_owner.as_ref() {
                         transcription::speaker::finish_terminal_voiceprint(owner, false);
@@ -322,13 +364,13 @@ fn open_session(
                 drop(engines);
                 let end = &out.end;
                 log::info!(
-                    "[ASR-SERVER-491] remote session {id} end: error={:?} audio={:.1}s chars={}",
+                    "[ASR-SERVER-491] remote session {id} end: mode={} error={:?} audio={:.1}s chars={}",
+                    mode.as_str(),
                     end.error,
                     end.audio_secs,
                     end.chars
                 );
                 send(&writer, &Frame::json(Kind::End, id, end));
-                // 正常说完的声纹落盘涉及磁盘 I/O，移至 task-finished 发出后再执行，避免阻塞前端关窗。
                 if completed {
                     if let Some(owner) = vp_owner.as_ref() {
                         transcription::speaker::finish_terminal_voiceprint(owner, true);

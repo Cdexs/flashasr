@@ -4,8 +4,8 @@
 > 
 > - 服务版本：**flashasr 0.1.0**
 > - 协议版本：**1**（连接码 `v=1`，`/v1/status` 返回 `"protocol": 1`）
-> - 文档版本：**v1.6.1**（版本规则见 [§11](#11-版本与兼容规则)，历史见 [§13](#13-修改历史)）
-> - 文档日期：2026-12-24
+> - 文档版本：**v1.7.0**（版本规则见 [§11](#11-版本与兼容规则)，历史见 [§13](#13-修改历史)）
+> - 文档日期：2026-12-31
 > - 参考实现：`tools/asr-client/feiyin_asr_client.py`（纯标准库 Python，可直接跑通全流程，也是服务端冒烟测试）
 
 ---
@@ -886,9 +886,9 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 - 每个请求单独一条连接：服务端回完即关闭（`Connection: close`）。不能在已升级的 WebSocket 连接上发 HTTP 请求。
 - 鉴权：`Authorization: Bearer <key>`，与识别用同一把 key；本机 key 同样只接受回环来源。
 - 响应头：`Content-Type: application/json`、`Content-Length`、`Cache-Control: no-store`、`Connection: close`。
-- 请求头须在握手时限（10 秒）内发完；查询串被忽略；请求正文被忽略。
+- 请求头须在握手时限（10 秒）内发完；`GET /v1/wordbook` 支持查询串 `?user_id=...`；`POST /v1/asr/flash`、`POST /v1/terminal/pair`、`PUT|POST /v1/wordbook` 读取请求正文。
 - 鉴权失败计入 IP 锁定（§4.3）。
-- 服务端暂停接入期间这两个接口**照常工作**。
+- 服务端暂停接入期间 `/v1/status`、`/v1/profile/voiceprint/reset`、`/v1/terminal/pair`、`/v1/wordbook` **照常工作**；`/v1/asr/flash` 会返回 `503 ServicePaused`。
 - 方法或路径不匹配（如 `POST /v1/status`）⇒ 被当作 WebSocket 升级处理，会以 401 或握手错误失败。
 
 ### 7.1 `GET /v1/status`：服务状态
@@ -910,8 +910,10 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
   "service": "flashasr",
   "version": "0.1.0",
   "protocol": 1,
+  "mode": "realtime",
   "engine_online": true,
   "local_realtime_ready": true,
+  "flash_ready": false,
   "llm_configured": false,
   "paused": false,
   "max_sessions": 8,
@@ -925,19 +927,21 @@ Authorization: Bearer MFRGGZDFMZTWQ2LKNNWG23TPOA
 | `service`              | string  | 恒为 `flashasr`                                                                    |
 | `version`              | string  | 服务程序版本（语义化版本号）                                                                   |
 | `protocol`             | integer | 协议版本，当前 `1`                                                                      |
+| `mode`                 | string  | 当前服务启动模式（二选一，进程内不可变）：`realtime`（实时流式）或 `flash`（极速转写）                         |
 | `engine_online`        | boolean | 识别引擎进程是否在线（崩溃后约 5 秒自动重启，期间为 `false`）                                             |
-| `local_realtime_ready` | boolean | 识别模型是否已加载完。`false` 时 `run-task` 会得到 `ModelNotReady`                              |
+| `local_realtime_ready` | boolean | 实时流式模型是否已加载完（仅 `mode = realtime` 时为 `true`）。`false` 时 `run-task` 会得到 `ModelNotReady` |
+| `flash_ready`          | boolean | Flash 极速转写模型是否已加载完（仅 `mode = flash` 时为 `true`，不加载 SenseVoice 与声纹）。`false` 时 `/v1/asr/flash` 会得到 `ModelNotReady` |
 | `llm_configured`       | boolean | 服务端是否启用大模型并填了地址和 key（输出优化可用）                                                     |
 | `paused`               | boolean | 服务端是否暂停接入。`true` 时新的升级请求得到 `503`，`run-task` 得到 `ServicePaused`                   |
 | `max_sessions`         | integer | 服务端能同时进行的识别路数上限（所有终端合计）。模型没加载完 / 引擎不在线时为 `0`                                     |
 | `active_sessions`      | integer | 此刻正在进行的识别路数（所有终端合计）                                                              |
 | `free_sessions`        | integer | `max_sessions - active_sessions`（不小于 0）。为 `0` 时新的 `run-task` 多半会得到 `ServiceBusy` |
 
-`engine_online = false` 时，`local_realtime_ready` 与 `llm_configured` 恒为 `false`，`max_sessions` / `free_sessions` 为 `0`。
+`engine_online = false` 时，`local_realtime_ready`、`flash_ready` 与 `llm_configured` 恒为 `false`，`max_sessions` / `free_sessions` 为 `0`。
 
 **`max_sessions` 的取值口径**：上限由显存决定，是**估算值**。识别模型加载完时按当时的空闲显存算一次（每路按约 150MB 计，先给本机留 1GB，硬顶 8 路；查不到显存时取硬顶 8），之后不再变。运行中显存被其他程序占用时，实际能开的路数可能更少——以 `run-task` 是否得到 `ServiceBusy` 为准。旧版服务端没有这三个字段，终端应按「缺字段 = 未知」处理。
 
-**能开始识别** ⇔ `engine_online && local_realtime_ready && !paused`。
+**能开始识别** ⇔ 实时模式下 `engine_online && local_realtime_ready && !paused`；Flash 模式下 `engine_online && flash_ready && !paused`。
 
 ### 7.2 `POST /v1/profile/voiceprint/reset`：重置当前用户声纹
 
@@ -958,13 +962,110 @@ Content-Length: 0
 { "reset": true }
 ```
 
-引擎离线时同样返回成功（服务端直接删除声纹档案，引擎重启后从空白开始）。
+引擎离线时同样返回成功（服务端直接删除声纹档案，引擎重启后从空白开始）。在 `flash` 模式下调用返回 `409 Conflict`（`{"error":"ModeMismatch"}`）。
 
-### 7.3 HTTP 错误
+### 7.3 `POST /v1/asr/flash`：Flash 极速转写（整段音频同步识别）
+
+仅当服务端以 **`mode = flash`** 启动时可用（`realtime` 模式下调用返回 `409 Conflict` + `ModeMismatch`；反之 `flash` 模式下调用 WebSocket `run-task` 同样返回 `ModeMismatch`）。
+
+- **音频格式与上限**（对齐千问官方 `qwen3-asr-flash`）：
+  - 支持 **WAV、MP3、M4A/AAC、FLAC、OGG/Vorbis、裸 PCM（16-bit LE 单声道）**，服务端自动混音为单声道并重采样至 16 kHz；
+  - 单次音频时长上限 **5 分钟（300 秒）**、原始音频体积上限 **25 MB**（超出返回 `413 PayloadTooLarge`）。
+- **两种请求体形态**：
+  1. **`multipart/form-data`（推荐，零 Base64 膨胀）**：字段 `file`（或 `audio`）传音频二进制文件；可选字段 `params`（JSON 字符串，字段与下方 JSON 参数一致）。
+  2. **`application/json`（对标千问官方 `qwen3-asr-flash`）**：支持 `input.audio`（`data:<mime>;base64,<data>` Data URL 或裸 Base64）或千问官方 `input.messages[].content[].audio`；支持 `asr_options`（`language`、`enable_itn`、`context`）与 `feiyin` 扩展参数。
+
+JSON 请求示例：
+
+```json
+{
+  "model": "qwen3-asr-flash",
+  "input": {
+    "audio": "data:audio/wav;base64,UklGRiQAAABXQVZF...",
+    "format": "wav",
+    "sample_rate": 16000
+  },
+  "asr_options": {
+    "language": "",
+    "enable_itn": true,
+    "context": ""
+  },
+  "feiyin": {
+    "user_id": "eric01",
+    "device_id": "mac-mini-01",
+    "device_name": "Mac mini",
+    "punctuation_prediction_enabled": true,
+    "strip_trailing_punct": false,
+    "chinese_script": "simplified",
+    "enhanced_disfluency": false,
+    "word_times": true,
+    "output_optimization_enabled": false,
+    "translation_enabled": false,
+    "vocabulary": ["自定义词条"]
+  }
+}
+```
+
+成功响应 `200 OK`：
+
+```json
+{
+  "request_id": "flash-1",
+  "model": "qwen3-asr-1.7b-flash",
+  "language": "zh",
+  "text": "今天天气很好，我们出去玩吧。",
+  "sentences": [
+    {
+      "sentence_id": 1,
+      "begin_time": 120,
+      "end_time": 2480,
+      "text": "今天天气很好，我们出去玩吧。",
+      "words": [
+        { "begin_time": 120, "end_time": 290, "text": "今", "punctuation": "", "source": "aligned" }
+      ]
+    }
+  ],
+  "translations": [],
+  "feiyin": {
+    "wordbook_hits": [],
+    "learn_suggestions": [],
+    "optimization_skipped": ""
+  },
+  "usage": {
+    "audio_ms": 2800,
+    "speech_ms": 2360,
+    "decode_ms": 185,
+    "align_ms": 42
+  }
+}
+```
+
+- `word_times` 默认 `false`（跳过 0.6B 对齐器，`sentences[].words` 为空数组，`align_ms = 0`，延迟最低）；设为 `true` 时执行 0.6B 强制对齐并返回毫秒级逐词时间码。
+
+### 7.4 `POST /v1/terminal/pair`：HTTP 终端配对绑定
+
+与 WebSocket `pair-terminal` 对等（两种服务模式下均可用），用于纯 HTTP 接入方完成首次配对码校验与 `user_id` / `device_id` 绑定。
+
+请求 JSON：`{ "user_id": "eric01", "device_id": "dev-01", "device_name": "My App", "pair_code": "123456" }`（也兼容包裹在 `feiyin` 对象内）。
+
+成功响应 `200 OK`：`{ "paired": true, "terminal_id": "...", "user_id": "eric01", "device_id": "dev-01" }`。
+
+### 7.5 `GET /v1/wordbook` 与 `PUT /v1/wordbook`（兼容 `POST`）：HTTP 词库管理
+
+与 WebSocket `get-wordbook` / `update-wordbook` 对等（两种服务模式下均可用）：
+
+- `GET /v1/wordbook`（可选 `?user_id=...`）：返回 `{ "user_id", "user_count", "system_count", "user_words", "system_words", "entries" }`。
+- `PUT /v1/wordbook`（或 `POST /v1/wordbook`）：请求 JSON `{ "user_id"?, "user_words": [...] }`（兼容 `words`，禁止传 `system_words`），返回 `{ "user_id", "user_count", "system_count", "user_words", "system_words" }`。
+
+### 7.6 HTTP 错误
 
 | 状态                 | 正文                       | 触发                                                                | 处理         |
 | ------------------ | ------------------------ | ----------------------------------------------------------------- | ---------- |
-| `401 Unauthorized` | `{"error":"InvalidKey"}` | 没带 key、key 无效 / 过期 / 已撤销、本机 key 从非回环地址来（**一律报 `InvalidKey`**，不细分） | 提示重新配对；不重试 |
+| `400 Bad Request`  | `{"error":"InvalidParameter","message":"..."}` | JSON/Multipart 格式错误、音频损坏或不支持的编码、缺少必填参数 | 检查请求格式与音频 |
+| `401 Unauthorized` | `{"error":"InvalidKey"}` | 没带 key、key 无效 / 过期 / 已撤销、本机 key 从非回环地址来，或终端绑定校验失败 | 提示重新配对；不重试 |
+| `409 Conflict`     | `{"error":"ModeMismatch","message":"..."}` | 当前运行模式不支持该接口（如 `realtime` 调 `/v1/asr/flash`，或 `flash` 调声纹重置） | 先查 `/v1/status` 的 `mode` |
+| `413 Payload Too Large` | `{"error":"PayloadTooLarge","message":"..."}` | 音频超过 25 MB 或时长超过 5 分钟（300 秒） | 压缩或分段后重试 |
+| `503 Service Unavailable` | `{"error":"ServicePaused" | "ModelNotReady" | "ServiceBusy" | "EngineRestarted"}` | 服务暂停、模型未就绪、并发通道满或引擎重启 | 稍后退避重试 |
 | 连接被直接断开            | —                        | IP 被锁定、连接数已满                                                      | 不要循环重试     |
 
 ---
@@ -987,7 +1088,9 @@ Content-Length: 0
 | `ModelNotReady`     | `task-failed`（在 `task-started` 之后）            | 识别模型还没加载完，或引擎不在线                                                                                                                                                                                      | 保持                         | 「对方识别模型未就绪，稍后再试」；可轮询 `/v1/status` 直到 `local_realtime_ready = true` | ✅ 稍后 | ❌    |
 | `ServiceBusy`       | `task-failed`（在 `task-started` 之后）            | 服务端识别通道已满                                                                                                                                                                                             | 保持                         | 「对方正忙，稍后再试」；退避重试（如 1 s、2 s、4 s）                                    | ✅ 退避 | ❌    |
 | `EngineRestarted`   | `task-failed`                                 | 进行中的识别遇到服务端引擎崩溃（约 5 秒后自动拉起并重新加载模型）                                                                                                                                                                    | 保持                         | 「识别中断，请重说」；之后的 `run-task` 可能先得到 `ModelNotReady`                    | ✅ 重说 | ❌    |
-| `InternalError`     | `task-failed`                                 | 其它服务端内部错误                                                                                                                                                                                             | 保持                         | 「识别失败，可重试」                                                         | ✅    | ❌    |
+| `ModeMismatch`      | HTTP 409；`task-failed`                       | 当前启动模式与调用接口不匹配（`realtime` 调 `/v1/asr/flash`；`flash` 调 WS `run-task` 或声纹重置）                                                                                                                             | 保持                         | 先查 `/v1/status` 的 `mode`，切换服务端模式或使用对应接口                              | ❌    | ❌    |
+| `PayloadTooLarge`   | HTTP 413                                      | Flash 音频超过 25 MB 或时长超过 5 分钟（300 秒）                                                                                                                                                              | 断开                         | 缩短音频时长或降低码率后重试                                                     | ❌    | ❌    |
+| `InternalError`     | `task-failed`；HTTP 500 / 504                  | 其它服务端内部错误或识别超时                                                                                                                                                                                       | 保持 / 断开                    | 「识别失败，可重试」                                                         | ✅    | ❌    |
 
 其它网络层现象：
 
@@ -1915,7 +2018,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 | 连接码版本 | 连接码 `v`                   | `1`     | 连接码格式版本；终端不认识 ⇒ 拒绝并提示升级              |
 | 协议版本  | `/v1/status` → `protocol` | `1`     | WebSocket / HTTP 协议的大版本；不兼容的改动才会升    |
 | 服务版本  | `/v1/status` → `version`  | `0.1.0` | flashasr 程序版本（语义化版本号），用于判断某个增补功能是否可用 |
-| 文档版本  | 文档头部 / §13              | `v1.6.1` | 接口文档语义化版本（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清） |
+| 文档版本  | 文档头部 / §13              | `v1.7.0` | 接口文档语义化版本（`major` 随协议大版本，`minor` 为向后兼容接口增补，`patch` 为勘误/澄清） |
 
 ### 11.2 兼容约定
 
@@ -1938,7 +2041,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 连接前（或首次配对后）请求一次 `GET /v1/status`：
 
 1. `protocol` 等于终端支持的版本 ⇒ 可接入。
-2. `version` 用于判断增补功能。截至当前文档版本 `v1.6.1`（服务版本 `0.1.0`），已包含：本机配对文件、`scene` 场景参数、终稿扩展字段（`wordbook_hits` / `learn_suggestions` / `optimization_skipped`）、`usage.speech_ms`、`EngineRestarted` 错误码、`finish-task` 改翻译开关、HTTP `/v1/status`（含 `max_sessions` / `active_sessions` / `free_sessions`）与声纹重置、本机终端不绑设备、`feiyin.word_times`、6 位配对码 `pair_code`、`user_id` 跨终端共享词库/声纹（`pair-terminal` / `get-wordbook` / `update-wordbook`）、`feiyin.enhanced_disfluency` 增强结巴/口水/重复词优化（默认关闭；开启时含中/日/韩/英四语种叠词与拟态保护词表及未保护单字 2 连叠折叠）、ITN 多点/锚定单点版本号与语义「一」保留/还原、大模型 `3 秒` 快速熔断及建连/生成超时分离、中文主导保留精解原生标点（按语种分流剥标点）、松键收尾路径提速（复用实时 VAD 统计 `usage.speech_ms` 等）。
+2. `version` 用于判断增补功能。截至当前文档版本 `v1.7.0`（服务版本 `0.1.0`），已包含：本机配对文件、`scene` 场景参数、终稿扩展字段（`wordbook_hits` / `learn_suggestions` / `optimization_skipped`）、`usage.speech_ms`、`EngineRestarted` 错误码、`finish-task` 改翻译开关、HTTP `/v1/status`（含 `max_sessions` / `active_sessions` / `free_sessions`）与声纹重置、本机终端不绑设备、`feiyin.word_times`、6 位配对码 `pair_code`、`user_id` 跨终端共享词库/声纹（`pair-terminal` / `get-wordbook` / `update-wordbook`）、`feiyin.enhanced_disfluency` 增强结巴/口水/重复词优化（默认关闭；开启时含中/日/韩/英四语种叠词与拟态保护词表及未保护单字 2 连叠折叠）、ITN 多点/锚定单点版本号与语义「一」保留/还原、大模型 `3 秒` 快速熔断及建连/生成超时分离、中文主导保留精解原生标点（按语种分流剥标点）、松键收尾路径提速（复用实时 VAD 统计 `usage.speech_ms` 等）、Flash 极速转写服务模式（`realtime`/`flash` 二选一启动互斥、`/v1/status` 新增 `mode`/`flash_ready`、`POST /v1/asr/flash` 同步识别接口、`POST /v1/terminal/pair` 与 `GET`/`PUT /v1/wordbook` HTTP 配套接口、`ModeMismatch`/`PayloadTooLarge` 错误码）。
 3. `llm_configured` 决定是否在界面上提供「输出优化」（没配时开了也会被跳过）。
 
 > `/v1/status` 本身是 0.1.0 加入的。请求它得到非 HTTP 响应或握手失败（而网络正常）时，可视为更早的服务端：只支持基础识别、翻译与三项开关。
@@ -2015,6 +2118,7 @@ final class FlashAsrClient: NSObject, URLSessionWebSocketDelegate {
 
 | 文档版本 | 日期 | 协议 / 服务版本 | 变更类型 | 变更摘要 | 关联提交 / PR |
 | --- | --- | --- | --- | --- | --- |
+| `v1.7.0` | 2026-12-31 | `v1` / `0.1.0` | 接口增补（向后兼容） | 正式上线 **Flash 极速转写服务模式**（与 `realtime` 二选一启动，严格互斥，Flash 模式不加载 SenseVoice 与声纹模型）：① `GET /v1/status` 新增 `mode` 与 `flash_ready`；② 新增 `POST /v1/asr/flash` 同步整段音频识别接口，同时支持 `multipart/form-data` 文件直传与对标千问官方 `qwen3-asr-flash` 的 `application/json` Base64 Data URL，支持 WAV/MP3/M4A/FLAC/OGG/PCM（上限 5 分钟 / 25 MB），按 `word_times` 可选 0.6B 强制对齐逐词时间码；③ 新增配套 HTTP 接口 `POST /v1/terminal/pair`、`GET /v1/wordbook`、`PUT|POST /v1/wordbook`；④ 新增错误码 `ModeMismatch` 与 `PayloadTooLarge`；⑤ Windows 托盘菜单新增服务模式选择与按模式启动/停止控制 | `feat/flash-mode-service` |
 | `v1.6.1` | 2026-12-24 | `v1` / `0.1.0` | 行为说明同步（无接口/协议变动） | ① `punctuation_prediction_enabled: true` 改为按语种分流：以「`汉字数 ≥ 英文词数` + 精解模型 `<asr_text>` 语种标签」双判据识别中文主导场景（纯中文、中文夹少量英文、带 `zh` 标签的中文夹少量日/韩词），保留精解原生标点并跳过 CT-Transformer 推理（原文无有效标点时仍自动兜底补打）；英文、日文（含带 `ja` 标签的纯汉字日文）、韩文及无 `zh` 标签的含假名/谚文文本继续剥光重打；② 同步已合并 PR #13 的松键收尾提速（复用实时 VAD 时间线统计 `usage.speech_ms`、跳过远程终稿冗余预览重解、去除重复繁简规整、声纹落盘后置到终稿发送之后）；无协议字段变动 | `9cb388b`（PR #13）、`feat/zh-native-punct-lang-gate` |
 | `v1.6.0` | 2026-12-24 | `v1` / `0.1.0` | 行为更新（向后兼容） | 同步 `main`（PR #9～#12）线上实际行为：① `feiyin.enhanced_disfluency: true` 新增中/日/韩/英四语种精简叠词与拟声拟态保护词表（`disfluency-rules.toml`，不随包分发原始大词库，exe 同级可覆盖），保护强/弱叠词并启用未保护单字 2 连叠无停顿折叠（日文假名排除 `・` 与 `ー`）；② ITN 支持多点版本号（`1.1.4`、`0.9.8`）与锚定单点版本号（`v2.0`、`版本1.4`），并在指示/列举/序数/程度短语内保留并还原汉字「一」；③ 服务端大模型启用连接池复用与 `3s` 快速熔断冷却（优化与翻译共享），输出优化分离建连超时（首轮 `1s` / 连接失败等 `300ms` 重试 `2s`）与生成等待超时（`3s`），非连接失败或二次失败立即回退优化前文本；④ 补充预览单遍计算与热路径提速（无协议字段变动） | `b77c5b8`、`6e841ab`、`3dcc4fd`、`4268613`（PR #9～#12） |
 | `v1.5.0` | 2026-12-23 | `v1` / `0.1.0` | 接口增补 + 文档治理 | `run-task` 新增可选布尔参数 `parameters.feiyin.enhanced_disfluency`（默认 `false`），启用 A+B 增强结巴/口水/重复词管线（覆盖句前/句中/句尾纯犹豫词、口水词桥接、`CharTime` 停顿特征及同音截断前缀重说；无停顿单字 2 连叠保留）；`preview_text` 兜底路径接入去重与逐字时间重映射；参考客户端新增 `--enhanced-disfluency`；正式引入文档语义化版本号与修改历史 | `ad416b9`（PR #4） |
