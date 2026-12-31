@@ -3,7 +3,7 @@
 //! 职责：收 `transcribe_streaming_local` 派发的切片 / 长静默信号 ⇒ 组窗（含前文后缀、末尾窗）⇒ 投解码池
 //! （1.7B 精解 + 0.6B 强制对齐）⇒ 406 / 声纹 / 远场兜底 ⇒ `OrderedReflow` 有序拼接（按逐字时间）⇒
 //! 经 `acc_event_tx` 发 `PreviewReflow` 回灌 ⇒ 结束时返回（定稿前缀, 最新窗口文本, all_native, 总解码 ms, 声纹全剔,
-//! 远程会话的全文逐字时间）。
+//! 远程会话的全文逐字时间, 非兜底精解窗口主导语种标签）。
 //!
 //! 搬出的目的：本机录音会话与远程终端会话（DEC-111）共用**同一份**窗口逻辑，禁止复制第二份。
 //! 函数体与搬出前逐字相同（只把闭包捕获改成参数），本机路径行为不变。
@@ -26,12 +26,15 @@ pub(crate) fn run_acc_windows(
     align_last_window: bool,
     // 启用增强结巴 / 口水 / 重复词优化（`feiyin.enhanced_disfluency`）。
     enhanced_disfluency: bool,
-) -> (String, String, bool, f64, bool, AccTimes) {
+) -> (String, String, bool, f64, bool, AccTimes, Option<String>) {
     // ── SLIDING-WINDOW-367：滑动窗口（当前片+前1~3，12s 封顶）──
     // （阶段四·B）窗口解码投**并发池**（默认并发度 2，设 1 退顺序），
     // 结果按 window_seq **有序定稿**（对齐状态机串行）。
     let mut all_native = true;
     let mut total_decode_ms = 0.0f64;
+    // 非兜底精解窗口的原生语种标签权重（按非空白非标点字符数累计），供终稿分流剥标点节点。
+    let mut lang_weights: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     // VOICEPRINT-LEAK-460：本次录音各窗声纹保留 / 剔除的语音秒数累计。
     let (mut vp_kept_secs, mut vp_dropped_secs) = (0f32, 0f32);
     let mut recent_slices: Vec<Vec<f32>> = Vec::new();
@@ -334,11 +337,14 @@ pub(crate) fn run_acc_windows(
                                                     let (seq, dispatch_idx, r, ms, decode_done_at) = $res;
                                                     total_decode_ms += ms;
                                                     // SPEAKER-VERIFY-408B：本窗声纹剔除统计（供 406 放宽）。
-                                                    let win_drop = match &r {
-                                                        Ok((_, _, stats)) => stats.clone(),
-                                                        Err(_) => {
-                                                            transcription::AccDropStats::default()
+                                                    let (win_drop, win_model_lang) = match &r {
+                                                        Ok((_, _, stats)) => {
+                                                            (stats.clone(), stats.detected_lang.clone())
                                                         }
+                                                        Err(_) => (
+                                                            transcription::AccDropStats::default(),
+                                                            None,
+                                                        ),
                                                     };
                                                     vp_kept_secs += win_drop.kept_speech_secs;
                                                     vp_dropped_secs += win_drop.dropped_speech_secs;
@@ -560,6 +566,23 @@ pub(crate) fn run_acc_windows(
                                                         win_samples.iter().sum::<usize>() as f32
                                                             / 16000.0;
                                                     let text_chars = text.chars().count();
+                                                    // 仅统计非兜底精解窗口的模型原生语种权重（排除空白与标点，避免英文空格虚增权重）。
+                                                    if !is_fallback && text_chars > 0 {
+                                                        if let Some(ref lang) = win_model_lang {
+                                                            let w = text
+                                                                .chars()
+                                                                .filter(|c| {
+                                                                    !c.is_whitespace()
+                                                                        && !punctuation::is_punctuation(*c)
+                                                                })
+                                                                .count();
+                                                            if w > 0 {
+                                                                *lang_weights
+                                                                    .entry(lang.clone())
+                                                                    .or_insert(0) += w;
+                                                            }
+                                                        }
+                                                    }
                                                     // FORCED-ALIGN-456 / PIPE-SPEED-457 ①：精解结果先按无时间拼接（上一窗有时间 ⇒ 按其时间切）
                                                     // 立即回灌；本窗文字即精解原文（非流式 / pending 兜底）时，对齐时间晚到后
                                                     //（窗内秒 + 窗口绝对起点 = 录音虚拟时间轴）经 `refine_acc_window!` 按时间重拼。
@@ -1341,6 +1364,11 @@ pub(crate) fn run_acc_windows(
                 .map(|o| o.map(aligned_char_time))
                 .collect()
         });
+        // 同权时按字典序取靠前的标签（en/ja/ko 优先于 zh），宁可保守重打也不误留缺失标点的日韩文本。
+        let dominant_model_lang = lang_weights
+            .into_iter()
+            .max_by(|(la, wa), (lb, wb)| wa.cmp(wb).then_with(|| lb.cmp(la)))
+            .map(|(l, _)| l);
         (
             committed,
             last_window_text,
@@ -1348,6 +1376,7 @@ pub(crate) fn run_acc_windows(
             total_decode_ms,
             voiceprint_dropped_all(vp_kept_secs, vp_dropped_secs),
             final_times,
+            dominant_model_lang,
         )
     })
 }

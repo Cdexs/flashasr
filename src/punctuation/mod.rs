@@ -221,6 +221,69 @@ pub fn ct_unsupported_script(text: &str) -> bool {
     })
 }
 
+/// 按「汉字数 ≥ 英文词数 + 精解模型语种标签」双判据判定终稿是否属于中文主导场景。
+///
+/// 背景（DEC-112 修订）：Qwen3-ASR 1.7B 在日/韩输入时不输出标点，因此非中文主导场景仍沿用
+/// 「剥光有效标点 → 标点模型 / 日韩专用标点重打」流程；中文主导场景原生标点质量更优，跳过剥离
+/// 可直接保留原生标点并省掉一次 CT-Transformer 推理（若原文无有效标点，下游仍会兜底补打）。
+///
+/// - 含假名 / 谚文时：单靠字面无法区分「汉字偏多的日文」与「中文夹杂少量日/韩词」，仅在
+///   `model_lang` 明确为 `"zh"` 且 `汉字数 >= 英文词数` 时判为中文主导。
+/// - 不含假名 / 谚文时：若 `model_lang` 明确为 `"ja"` / `"ko"` / `"en"` 则判为非中文主导
+///   （如纯汉字日文短句或英文主导混排）；否则按 `汉字数 > 0 && 汉字数 >= 英文词数` 判定。
+pub fn is_chinese_dominant_for_native_punct(text: &str, model_lang: Option<&str>) -> bool {
+    let mut han = 0usize;
+    let mut en_words = 0usize;
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut in_en_word = false;
+
+    for c in text.chars() {
+        if ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{31F0}'..='\u{31FF}').contains(&c)
+            || ('\u{FF66}'..='\u{FF9D}').contains(&c)
+        {
+            has_kana = true;
+            in_en_word = false;
+        } else if ('\u{AC00}'..='\u{D7A3}').contains(&c)
+            || ('\u{1100}'..='\u{11FF}').contains(&c)
+            || ('\u{3130}'..='\u{318F}').contains(&c)
+        {
+            has_hangul = true;
+            in_en_word = false;
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{F900}'..='\u{FAFF}').contains(&c)
+        {
+            han += 1;
+            in_en_word = false;
+        } else if c.is_ascii_alphabetic() {
+            if !in_en_word {
+                en_words += 1;
+                in_en_word = true;
+            }
+        } else if c.is_ascii_digit() {
+            // 数字粘连在英文词内（如 GPT4 / Q3）不拆词，也不单独计为英文词。
+        } else if c == '\'' || c == '\u{2019}' {
+            // 保持词内缩写（如 don't / let's）计为同一个英文词。
+        } else {
+            in_en_word = false;
+        }
+    }
+
+    let han_dominant = han > 0 && han >= en_words;
+    let lang = model_lang.map(str::trim).filter(|s| !s.is_empty());
+    let is_lang = |target: &str| lang.is_some_and(|l| l.eq_ignore_ascii_case(target));
+
+    if has_kana || has_hangul {
+        return is_lang("zh") && han_dominant;
+    }
+    if is_lang("ja") || is_lang("ko") || is_lang("en") {
+        return false;
+    }
+    han_dominant
+}
+
 /// 从末尾循环剥离标点直到末字符非标点（PUNCT-GOVERNANCE-030-A B2）
 ///
 /// 处理连续标点：好？！ → 好，话…… → 话
@@ -1306,5 +1369,107 @@ mod punct478_seam_tests {
         // 模型失败 / 一侧没有内容字 ⇒ None（调用方保留原标点）。
         assert_eq!(judge_seam("好的。", "下面", |_| None), None);
         assert_eq!(judge_seam("。", "下面", |_| Some(String::new())), None);
+    }
+}
+
+#[cfg(test)]
+mod chinese_dominant_native_punct_tests {
+    use super::is_chinese_dominant_for_native_punct;
+
+    #[test]
+    fn pure_chinese_and_chinese_dominant_mixed_en_keep_native() {
+        assert!(is_chinese_dominant_for_native_punct(
+            "今天天气很好，我们出去玩吧。",
+            Some("zh")
+        ));
+        assert!(is_chinese_dominant_for_native_punct(
+            "今天天气很好，我们出去玩吧。",
+            None
+        ));
+        assert!(is_chinese_dominant_for_native_punct(
+            "我今天用 Docker 和 Kubernetes 部署。",
+            Some("zh")
+        ));
+        assert!(is_chinese_dominant_for_native_punct(
+            "我用 ChatGPT 写 Q3 OKR。",
+            None
+        ));
+        // 边界：汉字数 == 英文词数（2 == 2）仍判为中文主导。
+        assert!(is_chinese_dominant_for_native_punct(
+            "打开 GitHub Actions",
+            Some("zh")
+        ));
+        assert!(is_chinese_dominant_for_native_punct(
+            "打开 GitHub Actions",
+            None
+        ));
+        // 英文缩写词内撇号计为一个词（don't = 1），汉字 2 >= 1。
+        assert!(is_chinese_dominant_for_native_punct(
+            "她说 don't",
+            Some("zh")
+        ));
+    }
+
+    #[test]
+    fn english_japanese_korean_and_kanji_trap_strip_and_repunct() {
+        assert!(!is_chinese_dominant_for_native_punct(
+            "Hello, world. How are you?",
+            Some("en")
+        ));
+        assert!(!is_chinese_dominant_for_native_punct(
+            "Let's deploy the 飞书 bot tomorrow",
+            Some("zh")
+        ));
+        assert!(!is_chinese_dominant_for_native_punct(
+            "Let's deploy the 飞书 bot tomorrow",
+            None
+        ));
+        // 纯汉字日文 + 模型标签 ja ⇒ 不按中文保留原生标点。
+        assert!(!is_chinese_dominant_for_native_punct("東京駅", Some("ja")));
+        // 汉字偏多的正式日文（无标签或 ja）⇒ 不按中文保留原生标点。
+        assert!(!is_chinese_dominant_for_native_punct(
+            "東京駅で会議に参加します",
+            Some("ja")
+        ));
+        assert!(!is_chinese_dominant_for_native_punct(
+            "東京駅で会議に参加します",
+            None
+        ));
+        // 韩文
+        assert!(!is_chinese_dominant_for_native_punct(
+            "조금만 생각을",
+            Some("ko")
+        ));
+        assert!(!is_chinese_dominant_for_native_punct("조금만 생각을", None));
+        // 模型明确判为英文时，即使汉字数 >= 英文词数也尊重模型标签。
+        assert!(!is_chinese_dominant_for_native_punct("好的 OK", Some("en")));
+        // 无汉字的纯数字 / 标点 / 空串。
+        assert!(!is_chinese_dominant_for_native_punct("12345。", None));
+        assert!(!is_chinese_dominant_for_native_punct("", Some("zh")));
+    }
+
+    #[test]
+    fn chinese_quoting_kana_or_hangul_keeps_native_only_with_zh_tag() {
+        assert!(is_chinese_dominant_for_native_punct(
+            "我刚才说的ありがとう是什么意思？",
+            Some("zh")
+        ));
+        assert!(!is_chinese_dominant_for_native_punct(
+            "我刚才说的ありがとう是什么意思？",
+            None
+        ));
+        assert!(is_chinese_dominant_for_native_punct(
+            "他刚才说了 안녕하세요，然后就走了。",
+            Some("zh")
+        ));
+        assert!(!is_chinese_dominant_for_native_punct(
+            "他刚才说了 안녕하세요，然后就走了。",
+            None
+        ));
+        // 大写语种标签兼容。
+        assert!(is_chinese_dominant_for_native_punct(
+            "我刚才说的ありがとう是什么意思？",
+            Some("ZH")
+        ));
     }
 }

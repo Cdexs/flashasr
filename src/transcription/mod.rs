@@ -1247,6 +1247,9 @@ pub struct AccDropStats {
     pub kept_ranges: Vec<(usize, usize)>,
     /// FIX-421-R1：被剔除区间（**窗内坐标**）。`kept_ranges ∪ dropped_ranges` = 全部语音区间。
     pub dropped_ranges: Vec<(usize, usize)>,
+    /// 精解模型 `<asr_text>` 前缀自带的语种标签（`zh`/`en`/`ja`/`ko`；无前缀或解码失败为 `None`）。
+    /// 不含字符集兜底，供终稿「中文主导保留原生标点」与字面成分做独立双判据。
+    pub detected_lang: Option<String>,
 }
 
 /// SPEAKER-VERIFY-408B：按**字符集**粗判文本语种（无模型前缀时的兜底）：
@@ -1521,13 +1524,14 @@ pub(crate) fn transcribe_acc_ctx(
             }
         };
     // 408B①：解码前剔除统计（供 406 放宽 / 日志）。
-    let drop_stats = vp_filter
+    let mut drop_stats = vp_filter
         .as_ref()
         .map(|f| AccDropStats {
             dropped_speech_secs: f.dropped_secs,
             kept_speech_secs: f.kept_secs,
             kept_ranges: f.kept.clone(),
             dropped_ranges: f.dropped.clone(),
+            detected_lang: None,
         })
         .unwrap_or_default();
     let had_drop = drop_stats.dropped_speech_secs > 0.0;
@@ -1604,6 +1608,8 @@ pub(crate) fn transcribe_acc_ctx(
             (String::new(), None)
         }
     };
+    // 独立保存模型原生 `<asr_text>` 语种标签（不含字符集兜底），供终稿保留中文原生标点做双判据。
+    drop_stats.detected_lang = prefix_lang.clone();
     // SPEAKER-VERIFY-408B②③：本窗语种 L = 模型语种前缀优先，无前缀按解码文本字符集粗判。
     let win_lang: Option<String> = prefix_lang
         .clone()
